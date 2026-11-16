@@ -76,9 +76,10 @@ class processing_node_lifecycle_controller_t:
         base_layer,
         base_layer_id: str,
         filter_type: str,
+        restore_state: dict | None = None,
     ) -> filter_node_t:
         parent_node = self._forest.nodes_by_output_id.get (base_layer_id)
-        resolved_node_id = self._create_node_id ()
+        resolved_node_id = str(restore_state["id"]) if restore_state is not None else self._create_node_id ()
         node = filter_node_t (
             resolved_node_id,
             filter_type = str (filter_type),
@@ -99,6 +100,9 @@ class processing_node_lifecycle_controller_t:
             runtime_controller.on_output_layer,
             node,
         )
+        if restore_state is not None:
+            node.widget._pipeline_panel.controller.session_restoring = True
+            node.widget._pipeline_panel.controller.session_idle = True
         node.dock = self._viewer.window.add_dock_widget (
             scrollable_dock_content (
                 node.widget,
@@ -119,10 +123,10 @@ class processing_node_lifecycle_controller_t:
         if parent_node is not None:
             self._sync_node_metadata (parent_node)
 
-        if node.output_layer_id is None:
+        if node.output_layer_id is None and restore_state is None:
             self.submit_current_widget (node.widget)
 
-        if callable (self._activate_preview_target):
+        if restore_state is None and callable (self._activate_preview_target):
             self._activate_preview_target (node)
         self._sync_visible_widgets ()
         self._apply_node_dock_layout (node)

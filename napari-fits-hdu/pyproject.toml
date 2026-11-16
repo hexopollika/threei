@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "napari-fits-hdu"
-version = "0.1.0"
+version = "0.3.1"
 description = "napari plugin for switching and inspecting FITS HDU image layers."
 authors = [{ name = "Sattarov T.N." }]
 license = { text = "MIT" }
@@ -21,4 +21,4 @@ where = ["src"]
 include-package-data = true
 
 [tool.setuptools.package-data]
-napari_fits_hdu = ["napari.yaml"]
+napari_fits_hdu = ["napari.yaml", "gmos_detector_tables.json", "DRAGONS_LICENSE.txt"]

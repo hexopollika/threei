@@ -2,6 +2,8 @@
 # Licensed under the MIT License
 from __future__ import annotations
 
+from .geometry_builder import build_geometry_scenes, build_geometry_info_scene
+
 import threei.observation.overlay.scene_model as scene_model
 import math
 from time import perf_counter
@@ -94,6 +96,7 @@ class observation_build_flow_t:
             debug_reporter = self._debug_reporter,
             target_name_override_getter = target_name_override_getter,
             ephemeris_result_callback = ephemeris_result_callback,
+            geometry_requested_getter = self._geometry_requested,
         )
         self._metrics_builder = observation_metrics_builder_t (
             overlay_scene_manager = self._overlay_scene_manager,
@@ -104,12 +107,16 @@ class observation_build_flow_t:
             render_settings_getter = render_settings_getter,
         )
 
+    def _geometry_requested(self) -> bool:
+        settings = self._render_spec_factory.current_render_settings()
+        return settings.geometry_block.visible or settings.geometry_info_block.visible or settings.ecliptic_block.visible
+
     def _measurement_builder (self) -> observation_measurement_builder_t:
         return observation_measurement_builder_t (
             overlay_scene_manager = self._overlay_scene_manager,
             metrics_builder = self._metrics_builder,
             render_spec_factory = self._render_spec_factory,
-            resolve_ephemeris_resolution_with_fallback = self._resolve_ephemeris_resolution_with_fallback,
+            resolve_ephemeris_resolution_with_fallback = self._ephemeris_resolver.cached_resolution_with_fallback,
             layer_metadata_copy = self._layer_metadata_copy,
             block_layout_text_scale = self._block_layout_text_scale,
             estimate_measurement_text_hud_size_yx_px = self._estimate_measurement_text_hud_size_yx_px,
@@ -118,6 +125,7 @@ class observation_build_flow_t:
 
     def _compass_info_builder (self) -> observation_compass_info_builder_t:
         return observation_compass_info_builder_t (
+            measure_text = self._estimate_text_block_size_yx_px,
             status_messages = getattr (self, "_status_messages", None),
             build_compass_result = self._build_compass_result,
             build_info_result = self._build_info_result,
@@ -126,6 +134,7 @@ class observation_build_flow_t:
 
     def _full_builder (self) -> observation_full_builder_t:
         return observation_full_builder_t (
+            measure_text = self._estimate_text_block_size_yx_px,
             status_messages = self._status_messages,
             measurement_builder = self._measurement_builder (),
             build_compass_result = self._build_compass_result,
@@ -469,6 +478,34 @@ class observation_build_flow_t:
         if not bool (update_status):
             return
         self._status.value = self._status_messages.info_label_updated ()
+
+    def rebuild_geometry_overlays_for_layer(self, *, layer_adapter, block_key: str,
+                                            update_status: bool) -> observation_ephemeris_job_t | None:
+        if block_key not in {"geometry", "geometry_info", "ecliptic"}:
+            raise ValueError(block_key)
+        timings_ms: dict[str, float] = {}
+        prepared = self._prepare_rebuild_context(layer_adapter, timings_ms)
+        if prepared is None:
+            return None
+        job = self._prepare_ephemeris_job_for_layer(prepared.context, prepared.headers, layer_adapter)
+        cached = self._ephemeris_resolver.cached_resolution_for_job(job) if job is not None else None
+        geometry = cached.geometry if cached is not None else None
+        reason = cached.geometry_reason if cached is not None else (
+            "Waiting for ephemeris" if job is not None else "Observation context unavailable")
+        if block_key in {"geometry", "ecliptic"}:
+            scenes = build_geometry_scenes(prepared, geometry, self._estimate_text_block_size_yx_px)
+            scene = self._overlay_scene_manager.combine_components(scenes.front, scenes.side)
+        else:
+            scene = build_geometry_info_scene(prepared, geometry, reason, self._estimate_text_block_size_yx_px)
+        specs = self._render_spec_factory.geometry_layer_apply_specs(
+            prepared.update_ctx, prepared.render_settings, block_key, scene)
+        self._merge_apply_and_write_metadata(_scene_apply_metadata_request_t(
+            layer_adapter, prepared.observation_layout, prepared.measurement_area_geometry,
+            prepared.render_settings, specs, timings_ms))
+        settings = prepared.render_settings
+        visible = (settings.geometry_info_block.visible if block_key == "geometry_info"
+                   else settings.geometry_block.visible or settings.ecliptic_block.visible)
+        return job if cached is None and visible and self._ephemeris_job_has_request(job) else None
 
     def rebuild_compass_info_overlays_for_layer (
         self,
@@ -830,7 +867,7 @@ class observation_build_flow_t:
         request.timings_ms ["ephemeris"] = self._elapsed_ms (ephemeris_started_at)
         target_distance_au = ephemeris.target_distance_au
         if not bool (request.render_settings.compass_block.visible):
-            return _compass_result_t (target_distance_au = target_distance_au)
+            return _compass_result_t (target_distance_au = target_distance_au, geometry=ephemeris.geometry, geometry_reason=ephemeris.geometry_reason)
         compass_started_at = perf_counter ()
         group_build = self._overlay_scene_manager.build_compass_group_with_fit (
             wcs = request.context.wcs,
@@ -878,6 +915,8 @@ class observation_build_flow_t:
                 resolved_used_observer_location_id,
                 resolved_failed_observer_attempts,
                 target_distance_au = target_distance_au,
+                geometry=ephemeris.geometry,
+                geometry_reason=ephemeris.geometry_reason,
             )
         if str (group_build.failure_reason) == self._sun_failure_reason:
             error = self._status_messages.direction_solve_failed ()
@@ -887,6 +926,8 @@ class observation_build_flow_t:
         return _compass_result_t (
             error = error,
             target_distance_au = target_distance_au,
+                geometry=ephemeris.geometry,
+                geometry_reason=ephemeris.geometry_reason,
         )
 
     @staticmethod
@@ -1137,6 +1178,9 @@ class observation_build_flow_t:
             render_settings = request.render_settings,
             compass_scene = request.compass_scene,
             info_scene = request.info_scene,
+            geometry_scene = request.geometry_scene,
+            geometry_info_scene = request.geometry_info_scene,
+            ecliptic_scene = request.ecliptic_scene,
         )
 
     def _report_rebuild_unavailable (

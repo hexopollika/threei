@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threei.observation.overlay.scene_model as scene_model
+from threei.ui.observation import block_hit_test
 from dataclasses import dataclass
 from dataclasses import replace
 from collections.abc import Generator
@@ -82,12 +83,15 @@ class observation_block_move_controller_t:
         rebuild_measurement_overlays_for_layer: Callable[..., None] | None = None,
         rebuild_author_overlays_for_layer: Callable[..., None] | None = None,
         rebuild_compass_info_overlays_for_layer: Callable[..., None] | None = None,
+        rebuild_geometry_overlays_for_layer: Callable[..., None] | None = None,
         normalize_offset_px: Callable[[object], int],
         begin_preview_overlay: Callable[[preview_contracts.request_t], preview_contracts.result_t] | None = None,
         update_preview_overlay: Callable[[tuple [float, float]], preview_contracts.result_t] | None = None,
         end_preview_overlay: Callable[..., preview_contracts.result_t] | None = None,
         apply_preview_overlay: Callable[[preview_contracts.request_t], preview_contracts.result_t] | None = None,
         runtime_store: observation_runtime_store_t | None = None,
+        pick_block: Callable[[str, tuple[block_hit_test.target_t, ...], tuple[float, float]], str] | None = None,
+        highlight_block: Callable[[str, tuple[str, ...]], None] | None = None,
         data_per_screen_px_yx_resolver: Callable[[Any], tuple [float, float] | None] | None = None,
         state_mapper: panel_state_mapping.mapper_t | None = None,
     ):
@@ -110,6 +114,7 @@ class observation_block_move_controller_t:
             if callable (rebuild_author_overlays_for_layer)
             else rebuild_overlay_for_layer
         )
+        self._rebuild_geometry_overlays_for_layer = rebuild_geometry_overlays_for_layer
         self._rebuild_compass_info_overlays_for_layer = (
             rebuild_compass_info_overlays_for_layer
             if callable (rebuild_compass_info_overlays_for_layer)
@@ -132,16 +137,29 @@ class observation_block_move_controller_t:
             if isinstance (runtime_store, observation_runtime_store_t)
             else None
         )
+        self._enabled = False
         self._active_block_key = ""
         self._drag_session: _block_drag_session_t | _measurement_area_drag_session_t | None = None
+        self._pick_block = pick_block
+        self._highlight_block = highlight_block
+        self._hover_connected = False
         self._drag_connected = False
         self._pending_rebuild_layer_adapter = None
         self._pending_rebuild_mode = "full"
         self._rebuild_timer = self._create_rebuild_timer ()
+        self._preview_timer = self._create_preview_timer()
+        self._pending_preview_update: tuple[_drag_preview_t, tuple[float, float]] | None = None
+        self._interaction_layer = None
+        self._saved_interaction: dict[str, Any] = {}
+        self._drag_layer_adapter = None
+        self._drag_start_ui_state: panel_state.root_t | None = None
         self._block_attr_by_key = {
             "measurement_text": "measurement_text_block",
             "compass": "compass_block",
             "info": "info_block",
+            "geometry": "geometry_block",
+            "geometry_info": "geometry_info_block",
+            "ecliptic": "ecliptic_block",
             "author": "author_block",
         }
         self._block_widgets_by_key = {
@@ -150,19 +168,22 @@ class observation_block_move_controller_t:
             "info": self._widgets.info_block_widgets,
             "author": self._widgets.author_block_widgets,
         }
-        self._move_button_by_key = {
-            "measurement_area": self._widgets.measurement_area_move_button,
-            "measurement_text": self._widgets.measurement_text_block_widgets.move_button,
-            "compass": self._widgets.compass_block_widgets.move_button,
-            "info": self._widgets.info_block_widgets.move_button,
-            "author": self._widgets.author_block_widgets.move_button,
-        }
+        for key in ("geometry", "geometry_info", "ecliptic"):
+            block_widgets = getattr(self._widgets, key + "_block_widgets", None)
+            if block_widgets is not None:
+                self._block_widgets_by_key[key] = block_widgets
         self._connect_global_mouse_handler ()
         self._sync_move_button_states ()
 
     def cleanup (self) -> None:
         self._deactivate_move_mode ()
         self._cancel_pending_rebuild ()
+        for timer in (self._preview_timer, self._rebuild_timer):
+            if timer is not None and callable(getattr(timer, "deleteLater", None)):
+                timer.deleteLater()
+        if self._hover_connected:
+            self._viewer.mouse_move_callbacks.remove(self._hover_mouse_handler)
+            self._hover_connected = False
         if not self._drag_connected:
             return
         self._drag_connected = False
@@ -171,23 +192,21 @@ class observation_block_move_controller_t:
         except Exception:
             pass
 
-    def on_measurement_text_move_clicked (self, *_args) -> None:
-        self._toggle_move_mode ("measurement_text")
-
-    def on_measurement_area_move_clicked (self, *_args) -> None:
-        self._toggle_move_mode ("measurement_area")
-
-    def on_compass_move_clicked (self, *_args) -> None:
-        self._toggle_move_mode ("compass")
-
-    def on_info_move_clicked (self, *_args) -> None:
-        self._toggle_move_mode ("info")
-
-    def on_author_move_clicked (self, *_args) -> None:
-        self._toggle_move_mode ("author")
+    def on_block_move_clicked(self, *_args) -> None:
+        if self._enabled:
+            self._deactivate_move_mode()
+            return
+        self._enabled = True
+        self._apply_pan_zoom_for_active_image(enabled=False)
+        self._update_cursor()
+        self._sync_move_button_states()
 
     def cancel_move_mode (self) -> None:
         self._deactivate_move_mode ()
+
+    def on_source_removed(self, layer: object) -> None:
+        if self._interaction_layer is layer:
+            self._deactivate_move_mode()
 
     def active_block_key (self) -> str:
         return str (self._active_block_key or "")
@@ -198,49 +217,92 @@ class observation_block_move_controller_t:
     def _connect_global_mouse_handler (self) -> None:
         if self._drag_connected:
             return
+        callbacks = getattr(self._viewer, "mouse_move_callbacks", None)
+        if callbacks is not None:
+            callbacks.append(self._hover_mouse_handler)
+            self._hover_connected = True
         self._drag_connected = True
         try:
             self._viewer.mouse_drag_callbacks.append (self._global_mouse_handler)
         except Exception:
             self._drag_connected = False
 
-    def _toggle_move_mode (self, block_key: str) -> None:
-        key = str (block_key or "")
-        if key == self._active_block_key:
-            self._deactivate_move_mode ()
+    def _pick_event_block(self, event) -> str:
+        adapter = self._active_image_adapter()
+        if self._pick_block is None or not getattr(adapter, "is_valid", False):
+            return ""
+        position = getattr(event, "pos", None)
+        if position is None:
+            return ""
+        state = self._get_ui_state()
+        targets = tuple(block_hit_test.target_t(key, self._pick_components_for_block_key(key))
+                        for key, attr in self._block_attr_by_key.items() if getattr(state, attr).visible)
+        if state.measurement_area_visible:
+            targets += (block_hit_test.target_t("measurement_area", self._preview_components_for_block_key("measurement_area"), True),)
+        return self._pick_block(str(getattr(adapter, "layer_key", "")), targets, (float(position[0]), float(position[1])))
+
+    def _hover_mouse_handler(self, viewer_ref, event) -> None:
+        if not self._enabled or self._drag_session is not None:
             return
-        self._active_block_key = key if key in self._move_button_by_key else ""
-        self._apply_pan_zoom_for_active_image (enabled = not bool (self._active_block_key))
-        self._update_cursor ()
-        self._sync_move_button_states ()
+        self._active_block_key = self._pick_event_block(event)
+        if self._highlight_block is not None:
+            adapter = self._active_image_adapter()
+            self._highlight_block(str(getattr(adapter, "layer_key", "")), self._preview_components_for_block_key(self._active_block_key))
+        self._update_cursor()
 
     def _deactivate_move_mode (self) -> None:
-        self._end_drag_preview_session (
-            self._drag_session,
-            commit = False,
-        )
+        self._enabled = False
+        if self._highlight_block is not None:
+            self._highlight_block("", ())
+        self._cancel_pending_preview()
+        self._cancel_pending_rebuild()
+        self._end_drag_preview_session(self._drag_session, commit=False)
+        self._restore_cancelled_position()
         self._drag_session = None
+        self._drag_start_ui_state = None
+        self._drag_layer_adapter = None
         self._active_block_key = ""
-        self._flush_scheduled_rebuild ()
-        self._apply_pan_zoom_for_active_image (enabled = True)
-        self._update_cursor ()
-        self._sync_move_button_states ()
+        self._apply_pan_zoom_for_active_image(enabled=True)
+        self._update_cursor()
+        self._sync_move_button_states()
+
+    def _restore_cancelled_position(self) -> None:
+        session = self._drag_session
+        initial = self._drag_start_ui_state
+        adapter = self._drag_layer_adapter
+        if session is None or initial is None or adapter is None:
+            return
+        state = self._get_ui_state()
+        if isinstance(session, _measurement_area_drag_session_t):
+            next_state = replace(state, measurement_area_center_yx=initial.measurement_area_center_yx)
+            mode = "measurement"
+        else:
+            attr = self._block_attr_by_key[session.block_key]
+            start_block = getattr(initial, attr)
+            block = replace(getattr(state, attr), offset_x_px=start_block.offset_x_px, offset_y_px=start_block.offset_y_px)
+            next_state = replace(state, **{attr: block})
+            self._apply_block_state_to_widgets(self._block_widgets_by_key[session.block_key], block)
+            mode = self._rebuild_mode_for_block_key(session.block_key)
+        if next_state == state:
+            return
+        self._set_ui_state(next_state)
+        if getattr(self._active_image_adapter(), "layer", None) is getattr(adapter, "layer", None):
+            self._remember_active_layer_ui_state()
+        layers = getattr(self._viewer, "layers", None)
+        if layers is None or getattr(adapter, "layer", None) in layers:
+            self._rebuild_for_mode(mode, adapter)
 
     def _update_cursor (self) -> None:
         cursor = getattr (self._viewer, "cursor", None)
         if cursor is None:
             return
         try:
-            cursor.style = "crosshair" if self._active_block_key else "standard"
+            cursor.style = "crosshair" if self._enabled else "standard"
         except Exception:
             pass
 
-    def _sync_move_button_states (self) -> None:
-        for block_key, move_button in self._move_button_by_key.items ():
-            self._set_button_checked (
-                move_button,
-                checked = (block_key == self._active_block_key),
-            )
+    def _sync_move_button_states(self) -> None:
+        self._set_button_checked(self._widgets.block_move_button, checked=self._enabled)
 
     def _set_button_checked (self, button, *, checked: bool) -> None:
         if button is None:
@@ -265,18 +327,24 @@ class observation_block_move_controller_t:
             pass
 
     def _apply_pan_zoom_for_active_image (self, *, enabled: bool) -> None:
-        layer_adapter = self._active_image_adapter ()
-        layer = getattr (layer_adapter, "layer", None)
+        if enabled:
+            layer = self._interaction_layer
+            if layer is not None:
+                for name, value in self._saved_interaction.items():
+                    setattr(layer, name, value)
+            self._interaction_layer = None
+            self._saved_interaction = {}
+            return
+        layer = getattr(self._active_image_adapter(), "layer", None)
         if layer is None:
             return
-        for attr_name in ("mouse_pan", "mouse_zoom"):
-            try:
-                setattr (layer, attr_name, bool (enabled))
-            except Exception:
-                pass
+        self._interaction_layer = layer
+        self._saved_interaction = {name: getattr(layer, name) for name in ("mouse_pan", "mouse_zoom") if hasattr(layer, name)}
+        for name in self._saved_interaction:
+            setattr(layer, name, False)
 
     def _global_mouse_handler (self, viewer_ref, event) -> Generator[None, None, None]:
-        if not self._active_block_key:
+        if not self._enabled:
             return
         layer_adapter = self._active_image_adapter ()
         if not getattr (layer_adapter, "is_valid", False):
@@ -289,6 +357,11 @@ class observation_block_move_controller_t:
             return
         if not self._is_left_mouse_event (event):
             return
+        self._active_block_key = self._pick_event_block(event)
+        if not self._active_block_key:
+            return
+        if self._highlight_block is not None:
+            self._highlight_block("", ())
         start_drag_session_request = start_drag_session_request_t(
             self._active_block_key,
             layer_adapter,
@@ -299,38 +372,34 @@ class observation_block_move_controller_t:
         if drag_session is None:
             return
         self._drag_session = drag_session
-        self._mark_event_handled (event)
-        yield
-        while True:
-            active_session = self._drag_session
-            if active_session is None:
-                break
-            event_type = str (getattr (event, "type", "") or "")
-            if event_type == "mouse_move":
-                drag_active_block_request = drag_active_block_request_t(
-                    active_session,
-                    layer_adapter,
-                    layer,
-                    event,
-                )
-                self._drag_active_block(drag_active_block_request)
-                self._mark_event_handled (event)
-                yield
-                continue
-            if event_type == "mouse_release":
-                drag_active_block_request = drag_active_block_request_t(
-                    active_session,
-                    layer_adapter,
-                    layer,
-                    event,
-                )
-                self._drag_active_block(drag_active_block_request)
-                self._drag_session = None
-                self._mark_event_handled (event)
-                break
+        self._drag_layer_adapter = layer_adapter
+        self._drag_start_ui_state = self._get_ui_state()
+        self._mark_event_handled(event)
+        try:
             yield
+            while self._drag_session is drag_session:
+                event_type = str(getattr(event, "type", "") or "")
+                if event_type in {"mouse_move", "mouse_release"}:
+                    if event_type == "mouse_release":
+                        self._cancel_pending_preview()
+                    drag_request = drag_active_block_request_t(drag_session, layer_adapter, layer, event)
+                    self._drag_active_block(drag_request)
+                    self._mark_event_handled(event)
+                    if event_type == "mouse_release":
+                        self._drag_session = None
+                        self._drag_start_ui_state = None
+                        self._drag_layer_adapter = None
+                        self._active_block_key = ""
+                        self._update_cursor()
+                        break
+                yield
+        finally:
+            if self._drag_session is drag_session:
+                self._deactivate_move_mode()
 
     def _start_drag_session(self, request: start_drag_session_request_t):
+        if request.block_key == "ecliptic":
+            request = replace(request, block_key="geometry")
         data_yx = self._event_data_yx (request.layer, request.event)
         if data_yx is None:
             return None
@@ -378,9 +447,11 @@ class observation_block_move_controller_t:
 
     def _drag_active_block(self, request: drag_active_block_request_t) -> None:
         data_yx = self._event_data_yx (request.layer, request.event)
-        if data_yx is None:
-            return
         resolved_commit = str (getattr (request.event, "type", "") or "") == "mouse_release"
+        if data_yx is None:
+            if resolved_commit:
+                self._deactivate_move_mode()
+            return
         if isinstance (request.drag_session, _measurement_area_drag_session_t):
             delta_yx = (
                 float (data_yx [0]) - float (request.drag_session.start_cursor_yx [0]),
@@ -459,6 +530,10 @@ class observation_block_move_controller_t:
             start_cursor_yx = request.drag_session.start_cursor_yx,
             current_cursor_yx = data_yx,
             data_per_screen_px_yx = request.drag_session.data_per_screen_px_yx,
+        )
+        delta_yx = (
+            (updated_block.offset_y_px - request.drag_session.start_block_state.offset_y_px) * request.drag_session.data_per_screen_px_yx[0],
+            (updated_block.offset_x_px - request.drag_session.start_block_state.offset_x_px) * request.drag_session.data_per_screen_px_yx[1],
         )
         self._apply_dragged_block_state (
             request.drag_session.block_key,
@@ -676,6 +751,8 @@ class observation_block_move_controller_t:
             return "measurement"
         if key == "author":
             return "author"
+        if key in {"geometry", "geometry_info", "ecliptic"}:
+            return key
         if key in {"compass", "info"}:
             return "compass_info"
         return "full"
@@ -686,6 +763,10 @@ class observation_block_move_controller_t:
         layer_adapter,
     ) -> None:
         resolved_mode = str (mode or "full")
+        if resolved_mode in {"geometry", "geometry_info", "ecliptic"} and self._rebuild_geometry_overlays_for_layer is not None:
+            self._rebuild_geometry_overlays_for_layer(
+                layer_adapter=layer_adapter, block_key=resolved_mode, update_status=False)
+            return
         if resolved_mode == "measurement":
             self._rebuild_measurement_overlays_for_layer (
                 layer_adapter = layer_adapter,
@@ -728,10 +809,7 @@ class observation_block_move_controller_t:
             delta_yx,
         ):
             return
-        self._rebuild_for_mode (
-            mode,
-            layer_adapter,
-        )
+        self._deactivate_move_mode()
 
     def _apply_block_state_to_widgets (
         self,
@@ -782,23 +860,38 @@ class observation_block_move_controller_t:
             return None
         return preview
 
-    def _apply_drag_preview (
-        self,
-        preview: _drag_preview_t | None,
-        delta_yx: tuple [float, float],
-    ) -> None:
-        if not isinstance (preview, _drag_preview_t):
+    def _apply_drag_preview(self, preview: _drag_preview_t | None, delta_yx: tuple[float, float]) -> None:
+        if not isinstance(preview, _drag_preview_t):
             return
-        if self._overlay_scene_manager is None:
+        self._pending_preview_update = (preview, delta_yx)
+        timer = getattr(self, "_preview_timer", None)
+        if timer is None:
+            self._flush_preview_update()
+        elif not timer.isActive():
+            timer.start(self._DRAG_REBUILD_DEBOUNCE_MS)
+
+    def _create_preview_timer(self):
+        if QTimer is None:
+            return None
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(self._flush_preview_update)
+        return timer
+
+    def _cancel_pending_preview(self) -> None:
+        timer = getattr(self, "_preview_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._pending_preview_update = None
+
+    def _flush_preview_update(self) -> None:
+        pending = self._pending_preview_update
+        self._pending_preview_update = None
+        if pending is None:
             return
-        try:
-            if self._update_drag_preview_via_display_owner (
-                preview,
-                delta_yx,
-            ):
-                return
-        except Exception:
-            return
+        preview, delta = pending
+        if not self._update_drag_preview_via_display_owner(preview, delta):
+            self._deactivate_move_mode()
 
     def _begin_drag_preview_via_display_owner (
         self,
@@ -915,6 +1008,13 @@ class observation_block_move_controller_t:
         except Exception:
             return float (default_size)
 
+    def _pick_components_for_block_key(self, block_key: str) -> tuple[str, ...]:
+        if block_key == "geometry":
+            return tuple(self._overlay_scene_manager.GEOMETRY_COMPONENTS)
+        if block_key == "ecliptic":
+            return tuple(self._overlay_scene_manager.ECLIPTIC_COMPONENTS)
+        return self._preview_components_for_block_key(block_key)
+
     def _preview_components_for_block_key (
         self,
         block_key: str,
@@ -923,15 +1023,19 @@ class observation_block_move_controller_t:
         if self._overlay_scene_manager is None:
             return tuple ()
         if resolved_key == "measurement_area":
-            return tuple ([str (self._overlay_scene_manager.MEASUREMENT_BORDER_COMPONENT)])
+            return (str(self._overlay_scene_manager.MEASUREMENT_BORDER_COMPONENT), "measurement_area_background")
         if resolved_key == "measurement_text":
-            return tuple ([str (self._overlay_scene_manager.MEASUREMENT_SIZE_LABEL_COMPONENT)])
+            return (str(self._overlay_scene_manager.MEASUREMENT_SIZE_LABEL_COMPONENT), "measurement_text_background")
         if resolved_key == "author":
-            return tuple ([str (self._overlay_scene_manager.MEASUREMENT_PROCESSING_LABEL_COMPONENT)])
+            return tuple(self._overlay_scene_manager.AUTHOR_COMPONENTS)
         if resolved_key == "compass":
             return self._preview_components_without_layout_border (
                 self._overlay_scene_manager.SUN_COMPASS_COMPONENTS,
             )
+        if resolved_key in {"geometry", "ecliptic"}:
+            return (*self._overlay_scene_manager.GEOMETRY_COMPONENTS, *self._overlay_scene_manager.ECLIPTIC_COMPONENTS)
+        if resolved_key == "geometry_info":
+            return tuple(self._overlay_scene_manager.GEOMETRY_INFO_COMPONENTS)
         if resolved_key == "info":
             return self._preview_components_without_layout_border (
                 self._overlay_scene_manager.INFO_COMPONENTS,
@@ -983,7 +1087,8 @@ class observation_block_move_controller_t:
             self._flush_scheduled_rebuild ()
             return
         try:
-            timer.start (int (self._DRAG_REBUILD_DEBOUNCE_MS))
+            if not timer.isActive():
+                timer.start (int (self._DRAG_REBUILD_DEBOUNCE_MS))
         except Exception:
             self._flush_scheduled_rebuild ()
 
@@ -1010,7 +1115,7 @@ class observation_block_move_controller_t:
                 data_pos = np.asarray (event.position, dtype = np.float64).reshape (-1)
             except Exception:
                 return None
-        if data_pos.size < 2:
+        if data_pos.size < 2 or not np.isfinite(data_pos[-2:]).all():
             return None
         return float (data_pos [-2]), float (data_pos [-1])
 

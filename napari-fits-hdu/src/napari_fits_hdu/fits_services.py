@@ -2,14 +2,21 @@
 # Licensed under the MIT License
 from __future__ import annotations
 
+from collections import OrderedDict
+from pathlib import Path
+from threading import Lock
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
 
 import numpy as np
 import numpy.typing as npt
 from astropy.io import fits
 from astropy.wcs import WCS
 
+from .frame_info import inspection_t, summarize
+from .operations import checkpoint
+from .gmos_calibration import prepare, declaration, PIPELINE
+from .source_geometry import section_payload, geometry_payload
 from .gmos_mosaic import build_role_mosaic_config_t, gmos_mosaic_builder_t, gmos_role_mosaic_result_t
 
 LayerData = Tuple[Any, dict, str]
@@ -71,6 +78,11 @@ class FitsLayerContext:
     primary_header: fits.Header
     wcs: Optional[WCS]
     arrays: Optional[Dict[str, Optional[np.ndarray]]] = None
+    # Describes SCI values returned by this reader, not merely the input header.
+    science_preparation: str = "unknown"
+    science_preparation_notes: tuple[str, ...] = ()
+    source_geometry: dict | None = None
+    calibration: dict | None = None
 
 
 @dataclass(slots = True, frozen = True)
@@ -171,7 +183,8 @@ def _bitpix_dtype_name(bitpix: Any) -> Optional[str]:
 
 def _header_float_value(header: fits.Header, key: str, default: float) -> float:
     try:
-        return float(header.get(key, default))
+        value: Any = header.get(key, default)
+        return float(value)
     except Exception:
         return float(default)
 
@@ -253,16 +266,40 @@ def _is_memmap_scale_error(exc: Exception) -> bool:
     return all(hint in message for hint in _MEMMAP_SCALE_ERROR_HINTS)
 
 
-def _run_with_fits_open(path: str, operation: Callable[[fits.HDUList], Any]) -> Any:
+def _run_with_fits_open(path: str, operation: Callable[[fits.HDUList], Any], *, calibrate: bool = False) -> Any:
+    checkpoint(f"Reading FITS: {Path(path).name}")
     try:
         with fits.open(path, memmap = True) as hdul:
-            return operation(hdul)
+            # Astropy cannot memmap scaled/BLANK image samples. Inspect headers
+            # before calibration so a retry never repeats amplifier preparation.
+            requires_scaling = any(
+                h.header.get("NAXIS", 0) > 0 and (
+                    h.header.get("BSCALE", 1) != 1
+                    or h.header.get("BZERO", 0) != 0
+                    or (h.header.get("BITPIX", 0) > 0 and "BLANK" in h.header)
+                )
+                for h in hdul
+            )
+            if not requires_scaling:
+                return _operate_hdul(hdul, operation, calibrate)
     except ValueError as exc:
         if not _is_memmap_scale_error(exc):
             raise
 
     with fits.open(path, memmap = False) as hdul:
-        return operation(hdul)
+        return _operate_hdul(hdul, operation, calibrate)
+
+
+def _operate_hdul(hdul, operation, calibrate, source_storage=None):
+    if source_storage is None:
+        source_storage = {i: _hdu_storage_metadata(h) for i, h in enumerate(hdul)}
+    prepared = prepare(hdul) if calibrate else hdul
+    try:
+        cast(Any, prepared)._threei_source_storage = source_storage
+        return operation(prepared)
+    finally:
+        if prepared is not hdul:
+            prepared.close()
 
 
 def _variance_to_error_array(
@@ -393,14 +430,6 @@ def _default_hdu_index(hdul: fits.HDUList) -> int:
     return 0
 
 
-def _data_hdu_indices(hdul: fits.HDUList) -> List[int]:
-    return [
-        i
-        for i, hdu in enumerate(hdul)
-        if (hdu_view := _fits_hdu_view(hdu)) is not None and hdu_view.data is not None
-    ]
-
-
 @dataclass(frozen=True, slots=True)
 class fits_metadata_request_t:
     path: str
@@ -501,6 +530,8 @@ class fits_hdu_service_t:
         self._var_to_err_policy: VarToErrPolicy = _normalize_var_to_err_policy(var_to_err_policy)
         self._var_to_err_floor: float = _normalize_var_to_err_floor(var_to_err_floor)
         self._gmos_mosaic_builder = gmos_mosaic_builder_t()
+        self._options_lock = Lock()
+        self._options_cache: OrderedDict[tuple, tuple[tuple[int, ...], tuple[str, ...]]] = OrderedDict()
 
     def get_reader(self, path: PathLike) -> Optional[Callable[[PathLike], List[LayerData]]]:
         p0 = path[0] if isinstance(path, list) and path else path
@@ -517,21 +548,27 @@ class fits_hdu_service_t:
             path = path[0]
 
         signatures_holder: Dict[str, Any] = {}
+        options_key = self._options_key(str(path))
 
         def _read_default_hdu(hdul: fits.HDUList):
             signatures_holder.update(_header_signatures(hdul))
+            source_storage = {i: _hdu_storage_metadata(h) for i, h in enumerate(hdul)}
             idx = _default_hdu_index(hdul)
             selected = _fits_hdu_view(hdul[idx])
             if selected is None or selected.data is None:
                 return None
-            return idx
+            data, metadata = _operate_hdul(
+                hdul, lambda prepared: self._load_hdu_payload(prepared, str(path), idx, None, options_key),
+                True, source_storage,
+            )
+            return idx, data, metadata
 
-        idx = _run_with_fits_open(str(path), _read_default_hdu)
+        result = _run_with_fits_open(str(path), _read_default_hdu)
         if signatures_holder:
             _print_header_signatures(str(path), signatures_holder)
-        if idx is None:
+        if result is None:
             return []
-        data, fits_metadata = self.load_hdu_payload(path = str(path), hdu_index = idx)
+        idx, data, fits_metadata = result
         meta = {
             "name": f"FITS [{idx}]",
             "colormap": "gray",
@@ -546,68 +583,86 @@ class fits_hdu_service_t:
         hdu_index: int,
         dtype: ArrayDType | None = None,
     ) -> tuple[np.ndarray, Dict[str, Any]]:
-        def _load_payload(hdul: fits.HDUList):
-            source_storage_metadata = _hdu_storage_metadata(hdul[hdu_index])
-            selected = _fits_hdu_view(hdul[hdu_index])
-            selected_name = _hdu_name(selected)
-            associated = _resolve_associated_hdus(hdul, hdu_index)
-            requested_gmos_role = self._resolve_gmos_payload_role(
-                hdul,
-                selected_name,
-                associated,
-            )
-            if requested_gmos_role is None and self._gmos_mosaic_builder.is_gmos_hdul(hdul):
-                requested_gmos_role = "SCI"
-            gmos_payload = self._resolve_gmos_payload_data(
-                hdul,
-                requested_gmos_role,
-                hdu_index,
-            )
+        options_key = self._options_key(path)
+        return _run_with_fits_open(
+            path, lambda hdul: self._load_hdu_payload(hdul, path, hdu_index, dtype, options_key),
+            calibrate=True,
+        )
 
-            if gmos_payload.data is not None:
-                data = np.asarray(gmos_payload.data)
-            else:
-                data = selected.data if selected is not None else None
-                if data is None:
-                    raise ValueError(f"HDU {hdu_index} has no data")
+    def _load_hdu_payload(
+        self, hdul: fits.HDUList, path: str, hdu_index: int,
+        dtype: ArrayDType | None, options_key: tuple | None,
+    ) -> tuple[np.ndarray, Dict[str, Any]]:
+        source_storage_metadata = getattr(hdul, "_threei_source_storage", {}).get(hdu_index) or _hdu_storage_metadata(hdul[hdu_index])
+        selected = _fits_hdu_view(hdul[hdu_index])
+        selected_name = _hdu_name(selected)
+        associated = _resolve_associated_hdus(hdul, hdu_index)
+        requested_gmos_role = self._resolve_gmos_payload_role(
+            hdul,
+            selected_name,
+            associated,
+        )
+        if requested_gmos_role is None and self._gmos_mosaic_builder.is_gmos_hdul(hdul):
+            requested_gmos_role = "SCI"
+        gmos_payload = self._resolve_gmos_payload_data(
+            hdul,
+            requested_gmos_role,
+            hdu_index,
+        )
 
-            resolved_squeeze_2 = True
-            resolved_contiguous_2 = True
-            normalized = _normalize_array_for_processing(
-                data,
-                dtype,
-                resolved_squeeze_2,
-                resolved_contiguous_2,
-            )
-            signatures = _header_signatures(hdul)
-            resolved_extra_metadata = {
-                    **self._gmos_payload_metadata(
-                        gmos_payload.gmos_result,
-                        requested_role = gmos_payload.requested_role,
-                        resolved_role = gmos_payload.resolved_role,
-                        source_role = gmos_payload.source_role,
-                        fallback_applied = gmos_payload.fallback_applied,
-                    ),
-                    "fits_reader_impl": "napari_fits_hdu",
-                    "fits_header_signatures": signatures,
-                    "fits_source_dtype": _native_dtype_name(data),
-                    "fits_payload_dtype_policy": _dtype_policy_name(dtype),
-                    **source_storage_metadata,
-                }
-            fits_metadata_request = fits_metadata_request_t(
-                path,
-                hdul,
-                hdu_index,
-                normalized,
-                associated,
-                self._var_to_err_policy,
-                self._var_to_err_floor,
-                resolved_extra_metadata,
-            )
-            metadata = _build_fits_metadata(fits_metadata_request)
-            return normalized, metadata
+        if gmos_payload.data is not None:
+            data = np.asarray(gmos_payload.data)
+        else:
+            data = selected.data if selected is not None else None
+            if data is None:
+                raise ValueError(f"HDU {hdu_index} has no data")
 
-        return _run_with_fits_open(path, _load_payload)
+        resolved_squeeze_2 = True
+        resolved_contiguous_2 = True
+        checkpoint(f"Preparing HDU {hdu_index} image…")
+        normalized = _normalize_array_for_processing(
+            data,
+            dtype,
+            resolved_squeeze_2,
+            resolved_contiguous_2,
+        )
+        signatures = _header_signatures(hdul)
+        resolved_extra_metadata = {
+                **self._gmos_payload_metadata(
+                    gmos_payload.gmos_result,
+                    requested_role = gmos_payload.requested_role,
+                    resolved_role = gmos_payload.resolved_role,
+                    source_role = gmos_payload.source_role,
+                    fallback_applied = gmos_payload.fallback_applied,
+                ),
+                "fits_reader_impl": "napari_fits_hdu",
+                "fits_reader_pipeline": PIPELINE,
+                "fits_calibration": declaration(hdul),
+                "fits_header_signatures": signatures,
+                "fits_source_dtype": _native_dtype_name(data),
+                "fits_payload_dtype_policy": _dtype_policy_name(dtype),
+                **source_storage_metadata,
+            }
+        fits_metadata_request = fits_metadata_request_t(
+            path,
+            hdul,
+            hdu_index,
+            normalized,
+            associated,
+            self._var_to_err_policy,
+            self._var_to_err_floor,
+            resolved_extra_metadata,
+        )
+        metadata = _build_fits_metadata(fits_metadata_request)
+        if gmos_payload.gmos_result is not None and gmos_payload.resolved_role == "SCI":
+            if hdu_index == _default_hdu_index(hdul):
+                result = gmos_payload.gmos_result
+                has_wcs = _has_celestial_wcs(result.header or fits.Header(), hdul)
+                label = f"{hdu_index}: GMOS MOSAIC {tuple(result.array.shape)} [WCS:{'yes' if has_wcs else 'no'}]"
+                if self._options_key(path) == options_key:
+                    self._remember_options(options_key, ([hdu_index], [label]))
+        checkpoint("FITS image ready")
+        return normalized, metadata
 
     def load_fits_context(
         self,
@@ -647,23 +702,26 @@ class fits_hdu_service_t:
                 resolved_role_name = "ERR"
                 resolved_reference_hdu_index = hdu_index if selected_role == "ERR" else None
                 gmos_role_cache["ERR"] = self._gmos_role_payload(
-                    hdul,
-                    resolved_role_name,
-                    resolved_reference_hdu_index,
+                    hdul=hdul,
+                    role_name=resolved_role_name,
+                    reference_hdu_index=resolved_reference_hdu_index,
+                    include_source_geometry=False,
                 )
                 resolved_role_name = "VAR"
                 resolved_reference_hdu_index = hdu_index if selected_role == "VAR" else None
                 gmos_role_cache["VAR"] = self._gmos_role_payload(
-                    hdul,
-                    resolved_role_name,
-                    resolved_reference_hdu_index,
+                    hdul=hdul,
+                    role_name=resolved_role_name,
+                    reference_hdu_index=resolved_reference_hdu_index,
+                    include_source_geometry=False,
                 )
                 resolved_role_name = "DQ"
                 resolved_reference_hdu_index = hdu_index if selected_role == "DQ" else None
                 gmos_role_cache["DQ"] = self._gmos_role_payload(
-                    hdul,
-                    resolved_role_name,
-                    resolved_reference_hdu_index,
+                    hdul=hdul,
+                    role_name=resolved_role_name,
+                    reference_hdu_index=resolved_reference_hdu_index,
+                    include_source_geometry=False,
                 )
 
             for role in _ASSOCIATED_HDU_ROLES:
@@ -752,6 +810,19 @@ class fits_hdu_service_t:
             resolved_associated_hdu_sources = dict(associated.sources)
             primary = _fits_hdu_view(hdul[0]) if len(hdul) > 0 else None
             resolved_primary_header = primary.header.copy() if primary is not None else fits.Header()
+            science_mosaic = gmos_role_cache.get("SCI")
+            science_preparation = "gmos_mosaic" if science_mosaic is not None else "header_native"
+            science_preparation_notes = science_mosaic.warnings if science_mosaic is not None else ()
+            source_geometry = science_mosaic.source_geometry if science_mosaic is not None else None
+            if science_mosaic is None and int(cast(Any, wcs_header.get("NAXIS", 0))) == 2:
+                height = int(cast(Any, wcs_header.get("NAXIS2", 0)))
+                width = int(cast(Any, wcs_header.get("NAXIS1", 0)))
+                if height > 0 and width > 0:
+                    science_hdu = associated.indices.get("SCI")
+                    if science_hdu is None:
+                        science_hdu = resolved_selected_hdu_index
+                    section = section_payload((0, width, 0, height), wcs_header, science_hdu)
+                    source_geometry = geometry_payload((height, width), (section,))
             return FitsLayerContext(
                 resolved_path,
                 resolved_selected_hdu_index,
@@ -763,9 +834,13 @@ class fits_hdu_service_t:
                 resolved_primary_header,
                 wcs,
                 arrays,
+                science_preparation,
+                science_preparation_notes,
+                source_geometry,
+                declaration(hdul),
             )
 
-        return _run_with_fits_open(path, _load_context)
+        return _run_with_fits_open(path, _load_context, calibrate=True)
 
     def get_layer_fits_context(
         self,
@@ -832,7 +907,37 @@ class fits_hdu_service_t:
             metadata = dict(metadata),
         )
 
+    @staticmethod
+    def _options_key(path: str) -> tuple | None:
+        try:
+            resolved = Path(path).resolve()
+            stat = resolved.stat()
+        except (OSError, ValueError):
+            return None
+        return str(resolved), stat.st_mtime_ns, stat.st_size
+
+    def _remember_options(self, key: tuple | None, options) -> None:
+        if key is None:
+            return
+        with self._options_lock:
+            self._options_cache[key] = (tuple(options[0]), tuple(options[1]))
+            self._options_cache.move_to_end(key)
+            while len(self._options_cache) > 32:
+                self._options_cache.popitem(last=False)
+
+    def inspect_hdu(self, path: str, hdu_index: int) -> inspection_t:
+        fields = _run_with_fits_open(path, lambda hdul: summarize(hdul, hdu_index))
+        indices, labels = self.data_hdu_options(path)
+        return inspection_t(tuple(indices), tuple(labels), fields)
+
     def data_hdu_options(self, path: str) -> tuple[List[int], List[str]]:
+        checkpoint("Reading HDU list…")
+        key = self._options_key(path)
+        with self._options_lock:
+            cached = self._options_cache.get(key) if key is not None else None
+            if cached is not None and key is not None:
+                self._options_cache.move_to_end(key)
+                return list(cached[0]), list(cached[1])
         def _collect_options(hdul: fits.HDUList) -> tuple[List[int], List[str]]:
             if self._gmos_mosaic_builder.is_gmos_hdul(hdul):
                 default_idx = _default_hdu_index(hdul)
@@ -851,11 +956,25 @@ class fits_hdu_service_t:
                     label = f"{default_idx}: GMOS MOSAIC {shape} [{wcs_tag}]"
                     return [int(default_idx)], [label]
 
-            indices = _data_hdu_indices(hdul)
-            labels = [_label_for_hdu(_fits_hdu_view(hdul[i]), i, fobj = hdul) for i in indices]
+            indices, labels = [], []
+            for index, hdu in enumerate(hdul):
+                checkpoint("Reading HDU headers…", index, len(hdul))
+                header = hdu.header
+                naxis = int(header.get("NAXIS", 0))
+                shape = tuple(int(header.get(f"NAXIS{axis}", 0)) for axis in range(naxis, 0, -1))
+                if not shape or not all(shape):
+                    continue
+                if isinstance(hdu, (fits.BinTableHDU, fits.TableHDU)):
+                    shape = (int(header.get("NAXIS2", 0)),)
+                wcs_tag = "yes" if _has_celestial_wcs(header, hdul) else "no"
+                indices.append(index)
+                labels.append(f"{index}: {hdu.name} {shape} [WCS:{wcs_tag}]")
             return indices, labels
 
-        return _run_with_fits_open(path, _collect_options)
+        options = _run_with_fits_open(path, _collect_options)
+        if self._options_key(path) == key:
+            self._remember_options(key, options)
+        return options
 
     def replace_layer_fits_metadata(self, layer: Any, fits_metadata: Dict[str, Any]) -> None:
         metadata = getattr(layer, "metadata", {}) or {}
@@ -875,6 +994,8 @@ class fits_hdu_service_t:
         hdul: fits.HDUList,
         role_name: str,
         reference_hdu_index: Optional[int] = None,
+        *,
+        include_source_geometry: bool = True,
     ) -> Optional[gmos_role_mosaic_result_t]:
         if not self._gmos_mosaic_builder.is_gmos_hdul(hdul):
             return None
@@ -884,6 +1005,7 @@ class fits_hdu_service_t:
         mosaic_config = build_role_mosaic_config_t(
             role_name = role_upper,
             reference_hdu_index = reference_hdu_index,
+            include_source_geometry = include_source_geometry,
         )
         return self._gmos_mosaic_builder.build_role_mosaic(
             hdul,

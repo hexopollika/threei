@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Sattarov T.N.
 # Licensed under the MIT License
 from __future__ import annotations
+from threei.ui.observation import block_hit_test
 
 import threei.observation.overlay.scene_model as scene_model
 from typing import TYPE_CHECKING
@@ -55,6 +56,12 @@ class observation_apply_controller_t:
         )
         self._last_timings_ms = tuple (result.timings_ms)
         return result.scene
+
+    def pick_block(self, source_key: str, targets: tuple[block_hit_test.target_t, ...], position: tuple[float, float]) -> str:
+        return self._display_owner.pick_block(source_key, targets, position)
+
+    def highlight_block(self, source_key: str, components: tuple[str, ...]) -> None:
+        self._display_owner.highlight_block(source_key, components)
 
     def apply_preview_overlay (
         self,

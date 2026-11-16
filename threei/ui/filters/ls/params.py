@@ -48,6 +48,11 @@ class _ls_request_params_t:
     mags_score_smoothing_sigma_px: float = _DEFAULT_MAGS_SCORE_SMOOTHING_SIGMA_PX
     show_debug_layers: bool = False
     show_comparison_layers: bool = False
+    mags_generation: str = "v3"
+    mags_output_mode: str = "highlight"
+    mags_show_highlights: bool = True
+    mags_angle_span_deg: float = 6.0
+    mags_threshold_sigma: float = 3.0
 
     @classmethod
     def default(cls) -> "_ls_request_params_t":
@@ -73,7 +78,15 @@ class _ls_request_params_t:
 
     @classmethod
     def from_request(cls, request) -> "_ls_request_params_t":
+        generation = str(request.get("mags_generation", "v2"))
+        if generation not in {"v2", "v3"}:
+            raise ValueError(f"Unsupported MAGS generation: {generation!r}")
         return cls(
+            mags_generation=generation,
+            mags_output_mode=str(request.get("mags_output_mode", "highlight")),
+            mags_show_highlights=bool(request.get("mags_show_highlights", True)),
+            mags_angle_span_deg=float(request.get("mags_angle_span_deg", 6.0)),
+            mags_threshold_sigma=float(request.get("mags_threshold_sigma", 3.0)),
             mode=_normalized_ls_mode(request.get("mode", "classic")),
             angle=float(request["angle"]),
             clip=float(request.get("clip", 1.0)),
@@ -125,7 +138,8 @@ class _ls_request_params_t:
         )
 
     def to_payload(self) -> dict:
-        return {
+        payload = {
+            "mags_generation": self.mags_generation,
             "mode": _normalized_ls_mode(self.mode),
             "angle": float(self.angle),
             "clip": float(self.clip),
@@ -144,3 +158,12 @@ class _ls_request_params_t:
             "show_debug_layers": bool(self.show_debug_layers),
             "show_comparison_layers": bool(self.show_comparison_layers),
         }
+        if self.mags_generation == "v3":
+            for key in ("mags_angle_delta_deg", "mags_ghost_response_gamma", "mags_ghost_selectivity",
+                        "mags_preserve_guard", "mags_uncertainty_guard", "mags_score_smoothing_sigma_px"):
+                payload.pop(key)
+            payload.update(mags_output_mode=self.mags_output_mode,
+                           mags_show_highlights=bool(self.mags_show_highlights),
+                           mags_angle_span_deg=float(self.mags_angle_span_deg),
+                           mags_threshold_sigma=float(self.mags_threshold_sigma))
+        return payload

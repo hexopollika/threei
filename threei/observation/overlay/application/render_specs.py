@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threei.observation.overlay.scene_model as scene_model
+from threei.observation.overlay.application.backgrounds import decorate
 from dataclasses import dataclass
 import math
 from typing import TYPE_CHECKING, Any, Callable
@@ -11,6 +12,7 @@ import threei.observation.overlay.panel_state as panel_state
 import threei.observation.overlay.render_contracts as render_contracts
 import threei.observation.overlay.update_context as update_context
 from threei.observation.overlay.scene.hud_geometry import HUD_DEFAULT_MARGIN_PX
+from threei.observation.overlay.scene.layout_geometry import observation_layout_rect
 
 if TYPE_CHECKING:
     from threei.observation.overlay.scene_manager import observation_scene_manager_t
@@ -24,20 +26,11 @@ class _layer_apply_spec_request_t:
     layout_side_px: float
     render_settings: render_contracts.settings_t | None = None
     base_scene: object | None = None
+    data_per_screen_px_yx: tuple[float, float] = (1.0, 1.0)
 
 
 class observation_render_spec_factory_t:
     HUD_INITIAL_MARGIN_PX = HUD_DEFAULT_MARGIN_PX
-    _LEGACY_PLACEMENT_DEBUG_COMPONENTS = (
-        "__debug_placement_frame",
-        "__debug_placement_cross",
-    )
-    _LEGACY_HUD_BLOCK_DEBUG_COMPONENTS = (
-        "__debug_hud_frame_size",
-        "__debug_hud_frame_author",
-        "__debug_hud_frame_info",
-        "__debug_hud_frame_compass",
-    )
 
     def __init__ (
         self,
@@ -189,11 +182,10 @@ class observation_render_spec_factory_t:
                     at_end = False,
                 ) + offset_x,
             )
-        return self._overlay_scene_manager.build_observation_layout_rect (
+        return observation_layout_rect (
             center_yx,
             resolved_image_shape,
-            height_px = float (height_data),
-            width_px = float (width_data),
+            (float (height_data), float (width_data)),
         )
 
     def hud_spec_for_block (
@@ -384,10 +376,17 @@ class observation_render_spec_factory_t:
                 compass_scene_value,
                 info_scene_value,
                 processing_scene_value,
+                self._scene_with_text_scale(
+                    self._scene_or_empty(render_bundle.geometry_scene, empty_scene),
+                    text_scale=1.0,
+                ),
+                self._scene_or_empty(render_bundle.geometry_info_scene, empty_scene),
+                self._scene_or_empty(render_bundle.ecliptic_scene, empty_scene),
             ),
             float (render_bundle.observation_layout.square_side_px),
             render_settings,
             empty_scene,
+            self._viewport_pixel(update_ctx),
         ))
 
     def measurement_layer_apply_specs (
@@ -411,11 +410,11 @@ class observation_render_spec_factory_t:
             update_ctx.layer_bundle,
             tuple ([
                 *self._overlay_scene_manager.MEASUREMENT_COMPONENTS,
-                *self._legacy_cleanup_components (),
             ]),
             measurement_block_scene,
             float (update_ctx.observation_layout.square_side_px),
             render_settings,
+            data_per_screen_px_yx=self._viewport_pixel(update_ctx),
         ))
 
     def author_layer_apply_specs (
@@ -429,7 +428,6 @@ class observation_render_spec_factory_t:
             update_ctx.layer_bundle,
             tuple ([
                 *self._overlay_scene_manager.AUTHOR_COMPONENTS,
-                *self._legacy_cleanup_components (),
             ]),
             self._scene_with_text_scale (
                 self._scene_or_empty (processing_scene, empty_scene),
@@ -437,6 +435,7 @@ class observation_render_spec_factory_t:
             ),
             float (update_ctx.observation_layout.square_side_px),
             render_settings,
+            data_per_screen_px_yx=self._viewport_pixel(update_ctx),
         ))
 
     def compass_info_layer_apply_specs (
@@ -446,6 +445,9 @@ class observation_render_spec_factory_t:
         render_settings: render_contracts.settings_t,
         compass_scene,
         info_scene,
+        geometry_scene=None,
+        geometry_info_scene=None,
+        ecliptic_scene=None,
     ) -> tuple [render_contracts.layer_apply_spec_t, ...]:
         empty_scene = self._overlay_scene_manager.combine_components ()
         return self._layer_apply_spec (_layer_apply_spec_request_t (
@@ -453,7 +455,9 @@ class observation_render_spec_factory_t:
             tuple ([
                 *self._overlay_scene_manager.SUN_COMPASS_COMPONENTS,
                 *self._overlay_scene_manager.INFO_COMPONENTS,
-                *self._legacy_cleanup_components (),
+                *self._overlay_scene_manager.GEOMETRY_COMPONENTS,
+                *self._overlay_scene_manager.GEOMETRY_INFO_COMPONENTS,
+                *self._overlay_scene_manager.ECLIPTIC_COMPONENTS,
             ]),
             self._overlay_scene_manager.combine_components (
                 self._scene_with_text_scale (
@@ -464,9 +468,25 @@ class observation_render_spec_factory_t:
                     self._scene_or_empty (info_scene, empty_scene),
                     text_scale = self.block_text_scale (render_settings.info_block),
                 ),
+                self._scene_with_text_scale(
+                    self._scene_or_empty(geometry_scene, empty_scene),
+                    text_scale=1.0,
+                ),
+                self._scene_or_empty(geometry_info_scene, empty_scene),
+                self._scene_or_empty(ecliptic_scene, empty_scene),
             ),
             float (update_ctx.observation_layout.square_side_px),
             render_settings,
+            data_per_screen_px_yx=self._viewport_pixel(update_ctx),
+        ))
+
+    def geometry_layer_apply_specs(self, update_ctx, render_settings, block_key: str, scene):
+        components = (self._overlay_scene_manager.GEOMETRY_INFO_COMPONENTS if block_key == "geometry_info"
+                      else (*self._overlay_scene_manager.GEOMETRY_COMPONENTS, *self._overlay_scene_manager.ECLIPTIC_COMPONENTS))
+        return self._layer_apply_spec(_layer_apply_spec_request_t(
+            update_ctx.layer_bundle, components, scene,
+            float(update_ctx.observation_layout.square_side_px), render_settings,
+            data_per_screen_px_yx=self._viewport_pixel(update_ctx),
         ))
 
     def _layer_apply_spec (
@@ -482,6 +502,12 @@ class observation_render_spec_factory_t:
         if not isinstance (added_scene, scene_model.scene_t):
             added_scene = scene_model.scene_t.empty ()
         render_settings = request.render_settings
+        if isinstance(render_settings, render_contracts.settings_t):
+            added_scene = decorate(added_scene, render_settings, request.data_per_screen_px_yx, self._overlay_scene_manager)
+            added_scene = self._overlay_scene_manager.apply_palette(
+                added_scene,
+                render_settings.palette,
+            )
         text_scale = (
             self.global_text_scale ()
             if not isinstance (render_settings, render_contracts.settings_t)
@@ -502,6 +528,12 @@ class observation_render_spec_factory_t:
         )
 
     @staticmethod
+    def _viewport_pixel(update_ctx) -> tuple[float, float]:
+        viewport = getattr(update_ctx, "viewport_context", None)
+        return observation_render_spec_factory_t._data_per_screen_px_yx(
+            getattr(viewport, "data_per_screen_px_yx", None))
+
+    @staticmethod
     def _scale_from_pct (value: Any) -> float:
         try:
             scale_pct = float (value)
@@ -517,20 +549,13 @@ class observation_render_spec_factory_t:
             *self._overlay_scene_manager.AUTHOR_COMPONENTS,
             *self._overlay_scene_manager.SUN_COMPASS_COMPONENTS,
             *self._overlay_scene_manager.INFO_COMPONENTS,
+            *self._overlay_scene_manager.GEOMETRY_COMPONENTS,
+            *self._overlay_scene_manager.GEOMETRY_INFO_COMPONENTS,
+                *self._overlay_scene_manager.ECLIPTIC_COMPONENTS,
             self._overlay_scene_manager.INFO_METRICS_LABEL_COMPONENT,
             self._overlay_scene_manager.INFO_METRICS_BOX_COMPONENT,
-            *self._legacy_cleanup_components (),
         ]
         return tuple (dict.fromkeys (str (component) for component in components))
-
-    def _legacy_cleanup_components (self) -> tuple [str, ...]:
-        return tuple (
-            str (component)
-            for component in (
-                *self._LEGACY_PLACEMENT_DEBUG_COMPONENTS,
-                *self._LEGACY_HUD_BLOCK_DEBUG_COMPONENTS,
-            )
-        )
 
     @staticmethod
     def _scene_or_empty (scene, empty_scene):

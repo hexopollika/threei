@@ -31,4 +31,6 @@ class viewer_component_t:
         return cls._instances.pop (viewer, None)
 
     def dispose (self):
-        return None
+        viewer = getattr (self, "viewer", None)
+        if viewer is not None and type (self).get (viewer) is self:
+            type (self).clear (viewer)

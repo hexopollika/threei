@@ -1,11 +1,16 @@
 # Copyright (c) 2026 Sattarov T.N.
 # Licensed under the MIT License
+from collections.abc import Callable
+
 from threei.processing.compute_manager import compute_manager_t
 from threei.ui.center_dependency_recompute_manager import (
     center_dependency_recompute_manager_t,
     target_center_changed_event_t,
 )
-from threei.ui.filters.dependencies import filter_requires_target_center
+from threei.ui.filters.dependencies import (
+    filter_requires_target_center,
+    filter_uses_image_masks,
+)
 from threei.ui.filters.factory import default_filter_panel_factory_t
 from threei.ui.filters.graph import processing_forest_t
 from threei.ui.processing.apply_controller import processing_apply_controller_t
@@ -22,12 +27,15 @@ from threei.ui.derived_image.preview_controls import (
     derived_image_preview_manager_t,
     derived_image_preview_target_t,
 )
+from threei.ui.masks import image_mask_registry_t
+from threei.ui.masks.registry import image_mask_change_event_t
 
 class processing_manager_t (viewer_component_t):
     FILTER_CHOICES = [
         ("background", "background"),
         ("denoise", "denoise"),
         ("unsharp", "unsharp"),
+        ("radial profile", "radial_profile"),
         ("larson-sekanina", "ls"),
     ]
     def __init__ (self, viewer):
@@ -39,6 +47,7 @@ class processing_manager_t (viewer_component_t):
         self.center_dependency_manager = center_dependency_recompute_manager_t.get (
             viewer
         )
+        self.mask_registry = image_mask_registry_t.setup (viewer)
         self.layer_registry = processing_layer_registry_t (
             viewer = self.viewer,
             nodes_by_id = self.forest.nodes_by_id,
@@ -59,6 +68,7 @@ class processing_manager_t (viewer_component_t):
             job_key_getter = self._job_key_for_node,
             preview_size_getter = self.preview_state_controller.node_preview_size,
             target_center_getter = self.layer_registry.layer_target_center,
+            mask_snapshot_getter = self.mask_registry.snapshot,
         )
         self.node_lifecycle_controller = processing_node_lifecycle_controller_t (
             viewer = self.viewer,
@@ -113,6 +123,12 @@ class processing_manager_t (viewer_component_t):
             qt_window.destroyed.connect (self._on_window_destroyed)
         if self.center_dependency_manager is not None:
             self.center_dependency_manager.register_handler (self)
+        self.mask_registry.register_handler (self)
+
+    @property
+    def base_layer_resolver(self) -> Callable[[object], object]:
+        """Read-only result-to-immediate-base lookup for UI composition."""
+        return self.layer_registry.resolve_base_layer
 
     def cleanup (self):
         if self._disposed:
@@ -126,6 +142,7 @@ class processing_manager_t (viewer_component_t):
         self.compute_manager.shutdown (wait = False)
         if self.center_dependency_manager is not None:
             self.center_dependency_manager.unregister_handler (self)
+        self.mask_registry.unregister_handler (self)
 
     def dispose (self):
         self.cleanup ()
@@ -218,7 +235,26 @@ class processing_manager_t (viewer_component_t):
         for node in list (self.forest.nodes_by_id.values ()):
             if not filter_requires_target_center (node.filter_type):
                 continue
-            if not self._node_depends_on_center_layer (
+            if not self._node_depends_on_source_layer (
+                node,
+                source_layer,
+                source_layer_key,
+            ):
+                continue
+            self.node_lifecycle_controller.submit_current_widget (node.widget)
+
+    def on_image_masks_changed (
+        self,
+        event: image_mask_change_event_t,
+    ) -> None:
+        if not bool (getattr (event, "affects_processing", True)):
+            return
+        source_layer = getattr (event, "source_layer", None)
+        source_layer_key = str (getattr (event, "source_layer_key", "") or "")
+        for node in list (self.forest.nodes_by_id.values ()):
+            if not filter_uses_image_masks (node.filter_type):
+                continue
+            if not self._node_depends_on_source_layer (
                 node,
                 source_layer,
                 source_layer_key,
@@ -227,7 +263,7 @@ class processing_manager_t (viewer_component_t):
             self.node_lifecycle_controller.submit_current_widget (node.widget)
 
     @staticmethod
-    def _node_depends_on_center_layer (
+    def _node_depends_on_source_layer (
         node,
         source_layer,
         source_layer_key: str,

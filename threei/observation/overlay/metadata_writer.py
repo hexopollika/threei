@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threei.observation.overlay.metadata_keys as metadata_keys
 import threei.observation.overlay.scene_model as scene_model
-from threei.ui.layers import image_layer_adapter_t
+from threei.observation.overlay.layer_adapter import layer_metadata_adapter_protocol_t
 from threei.observation.overlay.domain.compass import compass_solution_t
 import threei.observation.overlay.render_contracts as render_contracts
 from threei.observation.overlay.scene_manager import observation_scene_manager_t
@@ -21,7 +21,7 @@ class observation_metadata_writer_t:
 
     def write_common (
         self,
-        layer_adapter: image_layer_adapter_t,
+        layer_adapter: layer_metadata_adapter_protocol_t,
         observation_layout: scene_model.layout_t,
         measurement_area_geometry: scene_model.layout_t,
         scene: scene_model.scene_t,
@@ -58,7 +58,7 @@ class observation_metadata_writer_t:
 
     def write_direction_solution (
         self,
-        layer_adapter: image_layer_adapter_t,
+        layer_adapter: layer_metadata_adapter_protocol_t,
         solution: compass_solution_t,
         observer_source: str,
         observer_mode: str,
@@ -76,7 +76,7 @@ class observation_metadata_writer_t:
 
     def clear_observation_metadata (
         self,
-        layer_adapter: image_layer_adapter_t,
+        layer_adapter: layer_metadata_adapter_protocol_t,
     ) -> None:
         for key in self._observation_metadata_keys ():
             layer_adapter.metadata_pop (key, None)
@@ -96,7 +96,7 @@ class observation_metadata_writer_t:
 
     def _write_render_settings (
         self,
-        layer_adapter: image_layer_adapter_t,
+        layer_adapter: layer_metadata_adapter_protocol_t,
         render_settings: render_contracts.settings_t,
     ) -> None:
         layer_adapter.metadata_set (
@@ -116,6 +116,14 @@ class observation_metadata_writer_t:
             int (getattr (render_settings, "text_scale_pct", 100)),
         )
         layer_adapter.metadata_set (
+            metadata_keys.GEOMETRY_TEXT_SCALE_PCT,
+            int (render_settings.geometry_text_scale_pct),
+        )
+        layer_adapter.metadata_set (
+            metadata_keys.GEOMETRY_WEIGHT_PCT,
+            int (render_settings.geometry_weight_pct),
+        )
+        layer_adapter.metadata_set (
             metadata_keys.COMPASS_SCALE_PCT,
             int (getattr (render_settings, "compass_scale_pct", 100)),
         )
@@ -123,12 +131,17 @@ class observation_metadata_writer_t:
             metadata_keys.COMPASS_WEIGHT_PCT,
             int (getattr (render_settings, "compass_weight_pct", 100)),
         )
+        layer_adapter.metadata_set(metadata_keys.MEASUREMENT_AREA_BACKGROUND, render_settings.measurement_area_background)
         for prefix, block in (
+            (metadata_keys.ECLIPTIC_BLOCK_PREFIX, render_settings.ecliptic_block),
             (metadata_keys.MEASUREMENT_TEXT_BLOCK_PREFIX, render_settings.measurement_text_block),
             (metadata_keys.COMPASS_BLOCK_PREFIX, render_settings.compass_block),
             (metadata_keys.INFO_BLOCK_PREFIX, render_settings.info_block),
             (metadata_keys.AUTHOR_BLOCK_PREFIX, render_settings.author_block),
+            (metadata_keys.GEOMETRY_BLOCK_PREFIX, render_settings.geometry_block),
+            (metadata_keys.GEOMETRY_INFO_BLOCK_PREFIX, render_settings.geometry_info_block),
         ):
+            layer_adapter.metadata_set(metadata_keys.block_key(prefix, "background"), block.background)
             layer_adapter.metadata_set (
                 metadata_keys.block_key (prefix, "visible"),
                 bool (getattr (block, "visible", True)),

@@ -36,6 +36,7 @@ class tab_style_sync_t:
         self._dock_ids: set[int] = set()
         self._refresh_pending = False
         self._window_signals_connected = False
+        self._refresh_timer = None
         self._qobject = None
         self._qevent_type = None
         self._qdock_cls = None
@@ -52,7 +53,7 @@ class tab_style_sync_t:
 
     def _init_qt(self) -> bool:
         try:
-            from qtpy.QtCore import QObject, QEvent
+            from qtpy.QtCore import QObject, QEvent, QTimer
             from qtpy.QtWidgets import QDockWidget
         except Exception:
             return False
@@ -67,6 +68,9 @@ class tab_style_sync_t:
             self._qobject = _event_filter_t(self._qt_window)
         except Exception:
             self._qobject = _event_filter_t()
+        self._refresh_timer = QTimer(self._qobject)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.timeout.connect(self._run_refresh)
         self._qevent_type = QEvent.Type
         self._qdock_cls = QDockWidget
         return True
@@ -77,7 +81,9 @@ class tab_style_sync_t:
         if self._refresh_pending:
             return
         self._refresh_pending = True
-        self._run_refresh()
+        # ChildAdded/Removed can arrive while Qt is rebuilding its dock layout.
+        # Enumerate docks only after that native operation has returned.
+        self._refresh_timer.start(0)
 
     def _run_refresh(self) -> None:
         try:

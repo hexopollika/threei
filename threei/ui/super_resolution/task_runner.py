@@ -2,11 +2,21 @@
 # Licensed under the MIT License
 from __future__ import annotations
 
+from threei.operation import checkpoint, operation_cancelled_t
+from contextlib import AbstractContextManager, nullcontext
+from typing import cast
+from dataclasses import asdict
+import numpy as np
+
 import importlib
 import sys
 from pathlib import Path
 
+from threei.image_exclusion import from_payload as masks_from_payload, apply_weight as apply_mask_weight
 from threei.processing import SRFrame, run_target_superres
+from threei.processing.frame_data import frame_metadata_t
+from threei.processing.psf_payload import decode
+from threei.source_file import file_stamp
 from threei.ui.super_resolution.layer_queries import resolve_reference_index
 from threei.ui.super_resolution.runtime import (
     _DEFAULT_VAR_TO_ERR_FLOOR,
@@ -43,13 +53,27 @@ def run_sr_task (request, task_cache: sr_task_data_cache_t | None = None):
     if not hasattr (fits_mod, "load_fits_context"):
         raise RuntimeError ("napari_fits_hdu.load_fits_context is required")
 
+    operation_scope = getattr(fits_mod, "operation_scope", None)
+    progress_scope = cast(AbstractContextManager, operation_scope(checkpoint)) if callable(operation_scope) else nullcontext()
+    with progress_scope:
+        return _run_sr_task(fits_mod, request, task_cache)
+
+
+def _run_sr_task(fits_mod, request, task_cache):
     cache = task_cache if isinstance (task_cache, sr_task_data_cache_t) else sr_task_data_cache_t ()
 
     frames = []
+    err_dq_weighted_frames = 0
     used_specs = []
     warnings = list (request.get ("skipped_layers", []))
 
-    for spec in request ["frame_specs"]:
+    specs = request["frame_specs"]
+    psf_mode = request["params"].mode in ("single_band_psf", "multi_band")
+    for index, spec in enumerate(specs):
+        checkpoint("Loading frames…", index, len(specs), "frames")
+        if psf_mode and (spec.get('psf_source_stamp') is None
+                         or tuple(spec['psf_source_stamp']) != file_stamp(spec['fits_path'])):
+            raise ValueError(f"{spec['layer_name']}: source changed after PSF assignment")
         try:
             frame_key, frame_data = cache.load_frame_data (
                 fits_mod,
@@ -58,7 +82,11 @@ def run_sr_task (request, task_cache: sr_task_data_cache_t | None = None):
                 var_to_err_policy = str (request.get ("var_to_err_policy", _DEFAULT_VAR_TO_ERR_POLICY)),
                 var_to_err_floor = float (request.get ("var_to_err_floor", _DEFAULT_VAR_TO_ERR_FLOOR)),
             )
+        except operation_cancelled_t:
+            raise
         except Exception as exc:
+            if psf_mode:
+                raise ValueError(f"{spec['layer_name']}: FITS load failed") from exc
             warnings.append (f"{spec['layer_name']}: context load failed ({exc})")
             continue
 
@@ -97,6 +125,24 @@ def run_sr_task (request, task_cache: sr_task_data_cache_t | None = None):
             err_floor = float (request ["err_floor"]),
         )
 
+        if weight is not None:
+            err_dq_weighted_frames += 1
+        masked_pixels = 0
+        if request.get("use_image_masks", False):
+            masks = masks_from_payload(spec["image_masks"])
+            excluded = masks.rasterize(sci_arr.shape)
+            masked_pixels = int(np.count_nonzero(excluded))
+            weight = apply_mask_weight(weight, excluded)
+
+        metadata = getattr(frame_data, "metadata", frame_metadata_t())
+        psf = None
+        if psf_mode:
+            payload = spec.get('psf_input')
+            if (payload is None or payload['hdu'] != spec['fits_hdu_index']
+                    or tuple(payload['center_yx']) != (spec['center_y'], spec['center_x'])
+                    or tuple(spec['psf_source_stamp']) != file_stamp(spec['fits_path'])):
+                raise ValueError(f"{spec['layer_name']}: invalid or changed PSF source binding")
+            psf = decode(payload['psf'])
         frames.append (
             SRFrame (
                 sci_image = sci_arr,
@@ -104,17 +150,22 @@ def run_sr_task (request, task_cache: sr_task_data_cache_t | None = None):
                 y_center = float (spec ["center_y"]),
                 wcs = frame_data.wcs,
                 weight = weight,
+                metadata = metadata,
+                psf = psf,
+                source_geometry = getattr(frame_data, "source_geometry", None),
             )
         )
-        used_specs.append (spec)
+        used_specs.append ({**{key: value for key, value in spec.items() if key != "psf_source_stamp"}, "scientific_metadata": asdict(metadata), "image_masked_pixels": masked_pixels})
 
+    if psf_mode and (len(frames) != len(specs) or warnings):
+        raise ValueError('PSF mode requires every input and valid ERR/DQ/WCS: ' + '; '.join(warnings))
     if len (frames) < 2:
         tail = ""
         if warnings:
             tail = " | " + " ; ".join (warnings [:5])
         raise RuntimeError ("Target MFSR failed: need at least 2 valid frames after FITS/WCS checks" + tail)
 
-    weighted_frames = sum (1 for frame in frames if frame.weight is not None)
+    weighted_frames = err_dq_weighted_frames
     if len (frames) > 1 and weighted_frames == 0:
         warnings.append (
             "Target MFSR is running without ERR/DQ weights; all valid pixels use uniform weights."
@@ -138,8 +189,26 @@ def run_sr_task (request, task_cache: sr_task_data_cache_t | None = None):
         reference_index = reference_index,
         drizzle_backend = request.get ("sr_backend", "drizzle_reference"),
         reference_output_dtype = request.get ("reference_output_dtype"),
+        psf_cache = cache.psf_preparation if psf_mode else None,
     )
 
+    if result.band_results:
+        summary = result.multiband_report
+        assert summary is not None
+        if not summary['joint_report']['converged'] or any(not report['converged'] for report in summary['baseline_reports']):
+            warnings.append('Multi-band or independent control reached the iteration limit; inspect residuals before comparing.')
+        warnings.append('Experimental Multi-band: stationary scene assumed; input backgrounds retained; weights are not physically calibrated colours.')
+    if psf_mode:
+        for spec in specs:
+            if tuple(spec['psf_source_stamp']) != file_stamp(spec['fits_path']):
+                raise ValueError(f"{spec['layer_name']}: source changed during reconstruction")
+    if result.psf_report is not None:
+        if not result.psf_report['converged']:
+            warnings.append('PSF iteration limit reached; inspect the result or increase PSF iterations.')
+        warnings.append('Experimental PSF reconstruction assumes comparable calibrated surface brightness; no photometric normalization was applied.')
+        for spec in specs:
+            if tuple(spec['psf_source_stamp']) != file_stamp(spec['fits_path']):
+                raise ValueError(f"{spec['layer_name']}: source changed during reconstruction")
     return {
         "sr_result": result,
         "used_specs": used_specs,

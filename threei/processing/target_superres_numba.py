@@ -22,7 +22,7 @@ def numba_unavailable_reason() -> str:
 
 if _njit is not None:
 
-    @_njit(cache=True)
+    @_njit(cache=True, nogil=True)
     def _splat_square_drop_numba_kernel(
         out_value: np.ndarray,
         out_weight: np.ndarray,

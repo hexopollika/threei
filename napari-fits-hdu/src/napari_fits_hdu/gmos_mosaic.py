@@ -2,6 +2,9 @@
 # Licensed under the MIT License
 from __future__ import annotations
 
+from .operations import checkpoint
+from .source_geometry import section_payload, geometry_payload
+
 from dataclasses import dataclass
 import re
 from typing import Any, Dict, Iterable, Optional
@@ -15,7 +18,6 @@ _SECTION_PATTERN = re.compile(
 )
 _GMOS_INSTRUMENT_PREFIX = "GMOS"
 _MOSAIC_SECTION_KEYS = ("DATASEC", "DETSEC", "CCDSEC", "BIASSEC", "TRIMSEC", "AMPSEC")
-_GMOS_GAIN_KEYS = ("GAIN", "EGAIN")
 
 
 @dataclass(slots = True, frozen = True)
@@ -52,9 +54,9 @@ class gmos_amp_tile_t:
 
     def transform_crpix_to_mosaic(
         self,
-        *,
         crpix1: float,
         crpix2: float,
+        *,
         origin_x: int,
         origin_y: int,
     ) -> tuple[float, float]:
@@ -119,12 +121,14 @@ class gmos_role_mosaic_result_t:
     origin_x: int
     origin_y: int
     warnings: tuple[str, ...]
+    source_geometry: dict | None = None
 
 
 @dataclass(slots = True, frozen = True)
 class build_role_mosaic_config_t:
     role_name: str
     reference_hdu_index: Optional[int] = None
+    include_source_geometry: bool = True
 
 
 def _safe_float(value: Any) -> Optional[float]:
@@ -233,6 +237,7 @@ class gmos_amp_to_ccd_assembler_t:
         tiles: list[gmos_amp_tile_t] = []
 
         for hdu_index, hdu in enumerate(hdul):
+            checkpoint(f"Reading GMOS {role_upper} detectors…", hdu_index, len(hdul))
             if not _matches_role_hdu(hdu, role_upper):
                 continue
             raw = getattr(hdu, "data", None)
@@ -422,194 +427,10 @@ class gmos_ccd_to_mosaic_assembler_t:
         return mosaic, origin_x, origin_y, warnings
 
 
-class gmos_amp_photometric_calibrator_t:
-    def calibrate_tiles(
-        self,
-        tiles: list[gmos_amp_tile_t],
-        role_name: str,
-    ) -> tuple[list[gmos_amp_tile_t], list[str]]:
-        role_upper = str(role_name or "").upper()
-        warnings: list[str] = []
-        calibrated_tiles = list(tiles)
-        if not calibrated_tiles:
-            return calibrated_tiles, warnings
-
-        calibrated_tiles, gain_warnings = self._apply_gain_calibration(
-            calibrated_tiles,
-            role_upper,
-        )
-        warnings.extend(gain_warnings)
-
-        if self._offset_alignment_enabled(role_upper):
-            calibrated_tiles, offset_warnings = self._apply_offset_alignment(
-                calibrated_tiles,
-                role_upper,
-            )
-            warnings.extend(offset_warnings)
-
-        return calibrated_tiles, warnings
-
-    @staticmethod
-    def _gain_exponent_for_role(role_upper: str) -> int:
-        if role_upper in ("SCI", "ERR"):
-            return 1
-        if role_upper == "VAR":
-            return 2
-        return 0
-
-    @staticmethod
-    def _header_gain(header: fits.Header) -> Optional[float]:
-        for key in _GMOS_GAIN_KEYS:
-            value = _header_float(header, key)
-            if value is None:
-                continue
-            if np.isfinite(value) and value > 0.0:
-                return value
-        return None
-
-    def _apply_gain_calibration(
-        self,
-        tiles: list[gmos_amp_tile_t],
-        role_upper: str,
-    ) -> tuple[list[gmos_amp_tile_t], list[str]]:
-        exponent = self._gain_exponent_for_role(role_upper)
-        if exponent <= 0 or not tiles:
-            return tiles, []
-
-        raw_gains = [self._header_gain(tile.header) for tile in tiles]
-        valid_gains = [float(gain) for gain in raw_gains if gain is not None]
-        if not valid_gains:
-            return tiles, [f"{role_upper}: gain calibration skipped (no GAIN/EGAIN in amp headers)"]
-
-        fallback_gain = float(np.nanmedian(np.asarray(valid_gains, dtype = np.float64)))
-        warnings: list[str] = []
-        gains: list[float] = []
-        missing_gain_count = 0
-        for gain in raw_gains:
-            if gain is None:
-                gains.append(fallback_gain)
-                missing_gain_count += 1
-            else:
-                gains.append(float(gain))
-        if missing_gain_count > 0:
-            warnings.append(
-                f"{role_upper}: {missing_gain_count} amp(s) missing gain; using median gain {fallback_gain:.6g}"
-            )
-
-        calibrated_tiles: list[gmos_amp_tile_t] = []
-        applied_count = 0
-        for tile, gain in zip(tiles, gains):
-            factor = float(gain) ** int(exponent)
-            if not np.isfinite(factor) or factor <= 0.0:
-                warnings.append(f"{role_upper}[{tile.hdu_index}]: invalid gain factor {factor}; kept unscaled")
-                calibrated_tiles.append(tile)
-                continue
-
-            if np.isclose(factor, 1.0, rtol = 1e-6, atol = 1e-8):
-                calibrated_tiles.append(tile)
-                continue
-
-            resolved_data = np.asarray(tile.data, dtype = np.float64) * factor
-            calibrated_tiles.append(self._copy_tile_with_data(tile, resolved_data))
-            applied_count += 1
-
-        if applied_count > 0:
-            warnings.append(
-                f"{role_upper}: gain calibration applied to {applied_count}/{len(tiles)} amps "
-                f"(exponent={int(exponent)})"
-            )
-        return calibrated_tiles, warnings
-
-    @staticmethod
-    def _offset_alignment_enabled(role_upper: str) -> bool:
-        return role_upper == "SCI"
-
-    def _apply_offset_alignment(
-        self,
-        tiles: list[gmos_amp_tile_t],
-        role_upper: str,
-    ) -> tuple[list[gmos_amp_tile_t], list[str]]:
-        if not tiles:
-            return tiles, []
-
-        levels: list[Optional[float]] = [self._background_level(tile.data) for tile in tiles]
-        valid_levels = [float(level) for level in levels if level is not None and np.isfinite(level)]
-        if len(valid_levels) < 2:
-            return tiles, []
-
-        target_level = float(np.nanmedian(np.asarray(valid_levels, dtype = np.float64)))
-        warnings: list[str] = []
-        calibrated_tiles: list[gmos_amp_tile_t] = []
-        applied_count = 0
-        missing_level_count = 0
-        for tile, level in zip(tiles, levels):
-            if level is None or not np.isfinite(level):
-                calibrated_tiles.append(tile)
-                missing_level_count += 1
-                continue
-
-            offset = target_level - float(level)
-            if not np.isfinite(offset) or np.isclose(offset, 0.0, rtol = 1e-6, atol = 1e-8):
-                calibrated_tiles.append(tile)
-                continue
-
-            resolved_data = np.asarray(tile.data, dtype = np.float64) + offset
-            calibrated_tiles.append(
-                self._copy_tile_with_data(tile, resolved_data)
-            )
-            applied_count += 1
-
-        if missing_level_count > 0:
-            warnings.append(
-                f"{role_upper}: {missing_level_count} amp(s) missing robust background level for offset alignment"
-            )
-        if applied_count > 0:
-            warnings.append(
-                f"{role_upper}: additive offset alignment applied to {applied_count}/{len(tiles)} amps "
-                f"(target_background={target_level:.6g})"
-            )
-        return calibrated_tiles, warnings
-
-    @staticmethod
-    def _background_level(data: np.ndarray) -> Optional[float]:
-        arr = np.asarray(data, dtype = np.float64)
-        finite = arr[np.isfinite(arr)]
-        if finite.size == 0:
-            return None
-        if finite.size < 16:
-            return float(np.nanmedian(finite))
-
-        q10 = float(np.nanpercentile(finite, 10.0))
-        q90 = float(np.nanpercentile(finite, 90.0))
-        clipped = finite[(finite >= q10) & (finite <= q90)]
-        if clipped.size < 8:
-            clipped = finite
-        return float(np.nanmedian(clipped))
-
-    @staticmethod
-    def _copy_tile_with_data(tile: gmos_amp_tile_t, data: np.ndarray) -> gmos_amp_tile_t:
-        resolved_hdu_index = int(tile.hdu_index)
-        resolved_data_2 = np.asarray(data, dtype = np.float64)
-        return gmos_amp_tile_t(
-            resolved_hdu_index,
-            tile.extver,
-            resolved_data_2,
-            tile.det_section,
-            tile.ccd_section,
-            tile.data_section,
-            tile.det_flip_x,
-            tile.det_flip_y,
-            tile.net_flip_x,
-            tile.net_flip_y,
-            tile.header,
-        )
-
-
 class gmos_mosaic_builder_t:
     def __init__(self):
         self.section_parser = gmos_section_parser_t()
         self.amp_to_ccd = gmos_amp_to_ccd_assembler_t(section_parser = self.section_parser)
-        self.amp_calibrator = gmos_amp_photometric_calibrator_t()
         self.ccd_to_mosaic = gmos_ccd_to_mosaic_assembler_t()
 
     def is_gmos_hdul(self, hdul: fits.HDUList) -> bool:
@@ -633,15 +454,14 @@ class gmos_mosaic_builder_t:
         tiles, warnings = self.amp_to_ccd.build_tiles(hdul, role_name)
         if not tiles:
             return None
-        tiles, calibration_warnings = self.amp_calibrator.calibrate_tiles(
-            tiles,
-            role_name,
-        )
-        warnings.extend(calibration_warnings)
+        # Signal preparation is owned by gmos_calibration, before assembly.
+        # Never scale/equalize individual roles here: that would recalibrate
+        # prepared FITS and disconnect SCI from its uncertainty and DQ.
 
         # Assemble final GMOS image directly by DETSEC.
         # This avoids cross-CCD mixing when CCDSEC ranges are reused per chip.
         resolved_entries = [(tile.data, tile.det_section) for tile in tiles]
+        checkpoint(f"Assembling GMOS {role_name} mosaic…")
         mosaic, origin_x, origin_y, mosaic_warnings = _assemble_canvas(
             resolved_entries,
             fill_value,
@@ -663,8 +483,21 @@ class gmos_mosaic_builder_t:
             )
             header = _build_mosaic_header(mosaic_header_request)
 
+        source_geometry = None
+        if config.include_source_geometry:
+            sections = []
+            for tile in tiles:
+                tile_header = _build_mosaic_header(mosaic_header_request_t(
+                    tile, origin_x, origin_y, tuple(mosaic.shape), str(role_name).upper()))
+                x0 = tile.det_section.x0 - origin_x
+                y0 = tile.det_section.y0 - origin_y
+                sections.append(section_payload(
+                    (x0, x0 + tile.data.shape[1], y0, y0 + tile.data.shape[0]),
+                    tile_header, tile.hdu_index, transformed=True))
+            source_geometry = geometry_payload(tuple(mosaic.shape), tuple(sections))
+
         resolved_role_name = str(role_name).upper()
-        resolved_array = np.asarray(mosaic, dtype = np.float64)
+        resolved_array = np.asarray(mosaic)
         resolved_amp_count = len(tiles)
         resolved_ccd_count = int(ccd_count)
         resolved_origin_x = int(origin_x)
@@ -679,6 +512,7 @@ class gmos_mosaic_builder_t:
             resolved_origin_x,
             resolved_origin_y,
             resolved_warnings,
+            source_geometry,
         )
 
 
@@ -794,7 +628,15 @@ def _assemble_canvas(
     width = max(0, max_x - min_x)
     height = max(0, max_y - min_y)
 
-    canvas = np.full((height, width), fill_value, dtype = np.float64)
+    canvas_dtype = np.dtype(np.float64)
+    if str(role_name).upper() == "DQ":
+        dtypes = [np.asarray(data).dtype for data, _ in entries]
+        if any(dtype.kind not in "biu" for dtype in dtypes):
+            raise ValueError("GMOS DQ sections must have integer or boolean dtype")
+        canvas_dtype = np.result_type(*dtypes)
+        if canvas_dtype.kind not in "biu":
+            raise ValueError("GMOS DQ section dtypes cannot be combined without losing bits")
+    canvas = np.full((height, width), fill_value, dtype=canvas_dtype)
     occupancy = np.zeros((height, width), dtype = bool)
     for data, section in entries:
         dst_x0 = int(section.x0) - min_x
@@ -859,8 +701,8 @@ def _build_mosaic_header(request: mosaic_header_request_t) -> fits.Header:
         if crpix1 is None or crpix2 is None:
             return header
         crpix1_new, crpix2_new = request.reference_tile.transform_crpix_to_mosaic(
-            crpix1 = crpix1,
-            crpix2 = crpix2,
+            crpix1,
+            crpix2,
             origin_x = request.origin_x,
             origin_y = request.origin_y,
         )

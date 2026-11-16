@@ -30,11 +30,26 @@ class processing_visibility_controller_t:
     def sync_visible_widgets (self) -> None:
         visible_node_ids = self.visible_node_ids ()
         for node in self._forest.nodes_by_id.values ():
+            visible = node.node_id in visible_node_ids
             if node.dock is not None:
-                node.dock.setVisible (node.node_id in visible_node_ids)
+                node.dock.setVisible (visible)
+            self._sync_widget_visibility (
+                getattr (node, "widget", None),
+                visible,
+            )
         if callable (self._sync_preview_target):
             self._sync_preview_target ()
         self._rebalance_right_docks ()
+
+    @staticmethod
+    def _sync_widget_visibility (widget, visible: bool) -> None:
+        visibility_callback = getattr (widget, "_pipeline_visibility_changed", None)
+        if not callable (visibility_callback):
+            return
+        try:
+            visibility_callback (bool (visible))
+        except Exception:
+            pass
 
     def _rebalance_right_docks (self) -> None:
         viewer = getattr (self, "_viewer", None)

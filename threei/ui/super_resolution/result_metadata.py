@@ -74,6 +74,7 @@ def set_sr_layer_metadata (
         TARGET_CENTER_CORE_SIGMA_PX_KEY,
         TARGET_CENTER_CORE_FWHM_PX_KEY,
         TARGET_CENTER_CORE_FIT_SCORE_KEY,
+        "sr_spatial_regularization",
         "frame_center_yx",
         "sr_center_yx",
         IMAGE_CENTER_YX_KEY,
@@ -84,6 +85,8 @@ def set_sr_layer_metadata (
             LAYER_TYPE_KEY: LAYER_TYPE_SR_RESULT,
             "sr_role": role,
             "sr_reference_layer_name": request ["reference_layer_name"],
+            "sr_mode": getattr(request["params"], "mode", "classic"),
+            "sr_unknown_band": getattr(request["params"], "unknown_band", ""),
             "sr_scale": int (request ["params"].scale),
             "sr_output_mode": output_mode,
             "sr_output_dtype_requested": output_dtype,
@@ -102,6 +105,7 @@ def set_sr_layer_metadata (
             "sr_ibp_step": float (request ["params"].ibp_step),
             "sr_use_err": bool (request ["use_err"]),
             "sr_use_dq": bool (request ["use_dq"]),
+            "sr_use_image_masks": bool(request.get("use_image_masks", False)),
             "sr_err_floor": float (request ["err_floor"]),
             "sr_var_to_err_policy": str (request.get ("var_to_err_policy", _DEFAULT_VAR_TO_ERR_POLICY)),
             "sr_var_to_err_floor": float (request.get ("var_to_err_floor", _DEFAULT_VAR_TO_ERR_FLOOR)),
@@ -115,15 +119,40 @@ def set_sr_layer_metadata (
             "sr_hr_wcs": sr_result.hr_wcs,
         }
     )
+    if sr_result.multiband_report is not None:
+        md['sr_multiband_report'] = sr_result.multiband_report
+        md['sr_multiband_output_base'] = request['multiband_output_base']
+        md['sr_band_id'] = sr_result.band_id
+        md['sr_band_variant'] = sr_result.band_variant
+        md['sr_signal_unit'] = sr_result.multiband_report['output_unit']
+        md['sr_multiband_context_sources'] = [
+            {**{key: value for key, value in spec.items() if key != 'psf_input'},
+             'psf_source_stamp': list(spec['psf_input']['source_stamp'])}
+            for spec in task_result['multiband_used_specs']]
+    if sr_result.psf_report is not None:
+        md['sr_psf_report'] = dict(sr_result.psf_report)
+        if sr_result.psf_diagnostics and role == 'hr_image':
+            from threei.processing.sr_psf_diagnostics import encode
+            md['sr_psf_diagnostics'] = [encode(frame, binary=True) for frame in sr_result.psf_diagnostics]
+            md['sr_psf_grid_header'] = sr_result.hr_wcs.to_header().tostring()
+            md['sr_psf_reference_center_yx'] = list(task_result['reference_center_yx'])
+        md['sr_backend_used'] = sr_result.psf_report['algorithm']
+        md['sr_backend_requested'] = sr_result.psf_report['algorithm']
+        md['sr_psf_solver'] = request['params'].psf_solver
+        md['sr_psf_inputs'] = list(request['psf_inputs'])
+        md['sr_psf_iterations'] = request['params'].psf_iterations
+        md['sr_psf_regularization'] = request['params'].psf_regularization
+        if 'spatial_regularization' in sr_result.psf_report:
+            md['sr_spatial_regularization'] = dict(sr_result.psf_report['spatial_regularization'])
     hr_target_yx = getattr (sr_result, "hr_target_yx", None)
     if isinstance (hr_target_yx, (tuple, list)) and len (hr_target_yx) >= 2:
         hr_target_tuple = (float (hr_target_yx [0]), float (hr_target_yx [1]))
         md ["sr_hr_target_yx"] = hr_target_tuple
         _set_sr_target_center_metadata (
             md,
-            request = request,
-            reference_metadata = reference_metadata,
-            hr_target_yx = hr_target_tuple,
+            request,
+            reference_metadata,
+            hr_target_tuple,
         )
     else:
         raise ValueError ("sr_result.hr_target_yx is required")
@@ -135,7 +164,7 @@ def set_sr_layer_metadata (
         provenance_step_t (
             PROVENANCE_KIND_DATA,
             stage = "mfsr",
-            method = str (getattr (backend_resolution, "used", request.get ("sr_backend", "drizzle_reference"))),
+            method = sr_result.psf_report['algorithm'] if sr_result.psf_report is not None else str (getattr (backend_resolution, "used", request.get ("sr_backend", "drizzle_reference"))),
             summary = _sr_provenance_summary (task_result, request),
             params = _sr_provenance_params (task_result, request, backend_resolution),
         ),
@@ -164,6 +193,10 @@ def _sr_provenance_summary (task_result, request) -> str:
         summary = f"Target MFSR {_frame_count_text (frame_count)} x{int (params.scale)}"
     else:
         summary = f"Target MFSR x{int (params.scale)}"
+    if params.mode == "multi_band":
+        summary += " multi-band + PSF (experimental)"
+    elif params.mode == "single_band_psf":
+        summary += " single-band + PSF (experimental)"
     return f"{summary} {_sr_output_mode_summary (output_mode)}"
 
 
@@ -182,6 +215,8 @@ def _sr_provenance_params (task_result, request, backend_resolution) -> dict:
         )
     )
     payload = {
+        "mode": getattr(params, "mode", "classic"),
+        "unknown_band": getattr(params, "unknown_band", ""),
         "scale": int (params.scale),
         "frame_count": _sr_used_frame_count (task_result),
         "output_mode": output_mode,
@@ -201,6 +236,7 @@ def _sr_provenance_params (task_result, request, backend_resolution) -> dict:
         "ibp_step": float (params.ibp_step),
         "use_err": bool (request ["use_err"]),
         "use_dq": bool (request ["use_dq"]),
+        "use_image_masks": bool(request.get("use_image_masks", False)),
         "err_floor": float (request ["err_floor"]),
         "var_to_err_policy": str (request.get ("var_to_err_policy", _DEFAULT_VAR_TO_ERR_POLICY)),
         "var_to_err_floor": float (request.get ("var_to_err_floor", _DEFAULT_VAR_TO_ERR_FLOOR)),
@@ -211,6 +247,23 @@ def _sr_provenance_params (task_result, request, backend_resolution) -> dict:
             getattr (backend_resolution, "used", request.get ("sr_backend", "drizzle_reference")),
         ),
     }
+    if params.mode in ('single_band_psf', 'multi_band'):
+        payload['backend_used'] = task_result['sr_result'].psf_report['algorithm']
+        payload['psf_solver'] = params.psf_solver
+        payload['psf_report'] = dict(task_result['sr_result'].psf_report)
+        payload['psf_iterations'] = params.psf_iterations
+        payload['psf_regularization'] = params.psf_regularization
+        if 'spatial_regularization' in task_result['sr_result'].psf_report:
+            payload['spatial_regularization'] = dict(task_result['sr_result'].psf_report['spatial_regularization'])
+        for key in ('pixfrac', 'ibp_iters', 'ibp_step', 'backend_requested'):
+            payload.pop(key, None)
+    if params.mode == 'multi_band':
+        payload['multiband_components'] = params.multiband_components
+        payload['multiband_link'] = params.multiband_link
+        payload['multiband_stationary'] = params.multiband_stationary
+        payload['multiband_frame_count'] = len(task_result['multiband_used_specs'])
+        payload['band_id'] = task_result['sr_result'].band_id
+        payload['band_variant'] = task_result['sr_result'].band_variant
     fallback_reason = getattr (backend_resolution, "fallback_reason", None)
     if fallback_reason:
         payload ["backend_fallback"] = str (fallback_reason)
@@ -226,7 +279,6 @@ def _sr_result_image_dtype (sr_result) -> str:
 
 def _set_sr_target_center_metadata (
     metadata: dict,
-    *,
     request,
     reference_metadata,
     hr_target_yx: tuple [float, float],

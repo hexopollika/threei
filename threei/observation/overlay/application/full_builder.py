@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Callable
+from threei.observation.overlay.application.geometry_builder import build_geometry_scenes, build_geometry_info_scene
 
 from threei.observation.overlay.application.build_contracts import (
     _compass_result_t,
@@ -22,11 +23,13 @@ class observation_full_builder_t:
         self,
         *,
         status_messages,
+        measure_text: Callable[..., tuple[float, float]] | None = None,
         measurement_builder: observation_measurement_builder_t,
         build_compass_result: Callable[[compass_request_t], _compass_result_t],
         build_info_result: Callable[[info_request_t], _info_result_t],
         layer_apply_specs: Callable[..., tuple [render_contracts.layer_apply_spec_t, ...]],
     ) -> None:
+        self._measure_text = measure_text
         self._status_messages = status_messages
         self._measurement_builder = measurement_builder
         self._build_compass_result = build_compass_result
@@ -74,6 +77,7 @@ class observation_full_builder_t:
         ):
             info_result = self._info_result_with_missing_headers_error (info_result)
 
+        geometry_scenes = build_geometry_scenes(prepared, compass_result.geometry if compass_result is not None else None, self._measure_text)
         render_bundle = render_contracts.bundle_t (
             prepared.observation_layout,
             prepared.measurement_area_geometry,
@@ -84,6 +88,10 @@ class observation_full_builder_t:
             info_result.scene,
             measurement_result.measurement_text_scene,
             measurement_result.processing_scene,
+            geometry_scenes.front,
+            build_geometry_info_scene(prepared, compass_result.geometry if compass_result is not None else None,
+                compass_result.geometry_reason if compass_result is not None else "Waiting for ephemeris", self._measure_text),
+            geometry_scenes.side,
         )
         layer_specs = self._layer_apply_specs (
             prepared.update_ctx,
@@ -91,6 +99,9 @@ class observation_full_builder_t:
         )
         has_output = bool (
             (compass_result is not None and compass_result.scene is not None)
+            or (render_bundle.geometry_scene is not None and render_bundle.geometry_scene.has_content())
+            or (render_bundle.ecliptic_scene is not None and render_bundle.ecliptic_scene.has_content())
+            or (render_bundle.geometry_info_scene is not None and render_bundle.geometry_info_scene.has_content())
             or info_result.scene is not None
             or measurement_result.measurement_scene.has_content ()
             or measurement_result.measurement_text_scene.has_content ()

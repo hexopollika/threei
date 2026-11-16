@@ -54,6 +54,8 @@ class ls_classic_runtime_t:
 
     def update_base(self, image) -> None:
         arr = np.asarray(image)
+        if arr.ndim != 2 or arr.size == 0 or not np.all(np.isfinite(arr)):
+            raise ValueError("LS requires a non-empty finite 2D image; NaN/Inf masks are not supported")
         dtype = scientific_float_dtype(arr)
         shape = arr.shape
 
@@ -63,8 +65,6 @@ class ls_classic_runtime_t:
             if base is None:
                 raise RuntimeError("base image buffer is not initialized")
             np.copyto(base, arr, casting="unsafe")
-            if np.issubdtype(base.dtype, np.floating):
-                np.nan_to_num(base, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 
     def compute(
         self,

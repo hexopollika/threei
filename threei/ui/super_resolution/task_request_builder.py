@@ -89,6 +89,8 @@ def build_sr_task_request (
     var_to_err_floor: float,
     show_weight_layer: bool,
     sr_backend: object = "drizzle_reference",
+    use_image_masks: bool = False,
+    image_masks_getter=None,
 ):
     resolved_var_policy = _normalize_var_to_err_policy (var_to_err_policy)
     resolved_var_floor = _normalize_var_to_err_floor (var_to_err_floor)
@@ -96,7 +98,11 @@ def build_sr_task_request (
     frame_layers = []
     skipped = []
 
+    fits_mod = importlib.import_module("napari_fits_hdu")
+    validator = getattr(fits_mod, "validate_layer_preparation", None)
     for layer in selected_layers:
+        if callable(validator):
+            validator(layer)
         md = ensure_layer_metadata (layer)
         path = md.get ("fits_path")
         hdu_index = md.get ("fits_hdu_index")
@@ -116,6 +122,10 @@ def build_sr_task_request (
             "center_y": float (center_yx [0]),
             "center_x": float (center_yx [1]),
         })
+        if use_image_masks:
+            if image_masks_getter is None:
+                raise ValueError("Image masks are not connected")
+            frame_specs[-1]["image_masks"] = image_masks_getter(layer)
         frame_layers.append (layer)
 
     if not frame_specs:
@@ -176,6 +186,8 @@ def build_sr_task_request (
         "sr_output_dtype": normalized_sr_output_dtype (getattr (params, "output_dtype", None)),
         "use_err": bool (use_err),
         "use_dq": bool (use_dq),
+        "use_image_masks": bool(use_image_masks),
+        "image_masks": [spec.get("image_masks") for spec in frame_specs] if use_image_masks else None,
         "err_floor": float (err_floor),
         "var_to_err_policy": resolved_var_policy,
         "var_to_err_floor": float (resolved_var_floor),

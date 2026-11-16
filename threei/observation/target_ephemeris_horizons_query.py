@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from time import perf_counter
 from typing import Any, Optional, cast
 
+from threei.observation.geometry_query import query_geometry
+
 from astropy.coordinates import EarthLocation
 from astropy.time import Time
 import astropy.units as u
@@ -45,7 +47,7 @@ def _time_jd_float (value: object) -> Optional[float]:
 
 @dataclass (slots = True, frozen = True)
 class _horizons_query_result_t:
-    sample: dict [str, Optional[float]]
+    sample: dict [str, Any]
     timings_ms: tuple [tuple [str, float], ...] = ()
 
 
@@ -71,6 +73,7 @@ class horizons_query_client_t:
         observer_location: Optional[EarthLocation],
         observer_location_id: str = "",
         id_type: Optional[str],
+        include_geometry: bool = False,
     ) -> "_horizons_query_result_t":
         timings_ms: list [tuple [str, float]] = []
         try:
@@ -125,8 +128,20 @@ class horizons_query_client_t:
                 timings_ms = tuple (timings_ms),
             )
         row = table [0]
+        geometry = None
+        geometry_reason = ""
+        geometry_started_at = perf_counter ()
+        try:
+            if include_geometry:
+                geometry = query_geometry(Horizons, target_name, id_type, obstime, row)
+        except Exception:
+            # Geometry is optional; an unavailable arc must not discard compass data.
+            geometry_reason = "Orbital geometry unavailable"
+        timings_ms.append (("fetch_geometry", _elapsed_ms (geometry_started_at)))
         return _horizons_query_result_t (
             sample = {
+                "geometry": geometry,
+                "geometry_reason": geometry_reason,
                 "delta_au": self._coerce_optional_positive_float (self._row_value (row, "delta")),
                 "rh_au": self._coerce_optional_positive_float (self._row_value (row, "r")),
                 "sun_pa_deg": self._coerce_optional_pa_deg (self._row_value (row, "sunTargetPA")),

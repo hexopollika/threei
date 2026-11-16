@@ -5,13 +5,13 @@ from __future__ import annotations
 import importlib
 from functools import partial
 
-import napari
+from threei.ui.fits_loading.viewer import workspace_viewer_t
 
 from threei.app_metadata import about_dialog_lines, about_dialog_title, app_version_label
 
 
 def create_viewer (title: str):
-    viewer = napari.Viewer (title = str (title), show = False)
+    viewer = workspace_viewer_t (title = str (title), show = False)
     _hide_menu_bar_items (viewer)
     _install_about_menu_action (viewer)
     return viewer

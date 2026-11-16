@@ -4,8 +4,12 @@ magicgui
 qtpy
 numpy
 scipy
+pyamg>=5.3,<6
+threadpoolctl
 scikit-image
+PyWavelets
 astropy
+astroquery
 photutils
 opencv-python
 numba

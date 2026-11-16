@@ -4,6 +4,7 @@ from threei.ui.common.dock.layout import (
     content_pressure_split_sizes,
     dock_split_sizes_for_content,
     dock_pressure_split_sizes,
+    place_dock_before,
     rebalance_visible_docks_by_content,
     resize_docks_by_ratio,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "dock_split_sizes_for_content",
     "dock_pressure_split_sizes",
     "install_viewer_tab_style_sync",
+    "place_dock_before",
     "register_tabbed_dock_group_member",
     "rebalance_visible_docks_by_content",
     "refresh_tab_style",

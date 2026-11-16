@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import threei.observation.overlay.panel_state as panel_state
+from threei.observation.overlay.scene.palette import palette_t
 
 
 @dataclass(slots=True, frozen=True)
@@ -46,6 +47,15 @@ class settings_t:
     text_scale_pct: int = 100
     compass_scale_pct: int = 100
     compass_weight_pct: int = 100
+    palette: palette_t = field(default_factory=palette_t)
+    geometry_block: panel_state.block_t = field(default_factory=lambda: panel_state.block_t(visible=False, anchor="bottom_right", background=True))
+    geometry_text_scale_pct: int = 100
+    geometry_weight_pct: int = 100
+    geometry_info_block: panel_state.block_t = field(default_factory=lambda: panel_state.block_t(visible=False, anchor="bottom_right"))
+    ecliptic_block: panel_state.block_t = field(default_factory=lambda: panel_state.block_t(visible=False, anchor="top_right", background=True))
+    ecliptic_text_scale_pct: int = 100
+    ecliptic_weight_pct: int = 100
+    measurement_area_background: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -59,3 +69,6 @@ class bundle_t:
     info_scene: Optional[scene_model.scene_t]
     measurement_text_scene: scene_model.scene_t
     processing_scene: scene_model.scene_t
+    geometry_scene: scene_model.scene_t | None = None
+    geometry_info_scene: scene_model.scene_t | None = None
+    ecliptic_scene: scene_model.scene_t | None = None

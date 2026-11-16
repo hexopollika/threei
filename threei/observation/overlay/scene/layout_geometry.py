@@ -13,6 +13,40 @@ from threei.observation.overlay.shapes import (
 )
 
 
+def normalized_layout_center_yx(
+    center_yx: Optional[tuple[float, float]],
+    image_shape: tuple[int, ...],
+) -> tuple[float, float]:
+    if center_yx is not None:
+        center_y = float(center_yx[0])
+        center_x = float(center_yx[1])
+        if np.isfinite(center_y) and np.isfinite(center_x):
+            return center_y, center_x
+    if len(image_shape) >= 2:
+        height = max(1.0, float(image_shape[0]))
+        width = max(1.0, float(image_shape[1]))
+        return (0.5 * (height - 1.0), 0.5 * (width - 1.0))
+    return (0.0, 0.0)
+
+
+def observation_layout_rect(
+    center_yx: Optional[tuple[float, float]],
+    image_shape: tuple[int, ...],
+    size_yx_px: tuple[float, float],
+) -> scene_model.layout_t:
+    height = max(8.0, float(size_yx_px[0]))
+    width = max(8.0, float(size_yx_px[1]))
+    center = normalized_layout_center_yx(center_yx, image_shape)
+    half_height = 0.5 * height
+    half_width = 0.5 * width
+    return scene_model.layout_t(
+        center,
+        float(min(height, width)),
+        (float(center[0]) - half_height, float(center[1]) - half_width),
+        (float(center[0]) + half_height, float(center[1]) + half_width),
+    )
+
+
 class observation_layout_geometry_t:
     def __init__ (
         self,
@@ -32,7 +66,7 @@ class observation_layout_geometry_t:
         square_side_px: float,
     ) -> scene_model.layout_t:
         side = max (8.0, float (square_side_px))
-        center = self._normalize_center_yx (
+        center = normalized_layout_center_yx (
             center_yx,
             image_shape,
         )
@@ -54,21 +88,10 @@ class observation_layout_geometry_t:
         image_shape: tuple [int, ...],
         size_yx_px: tuple[float, float],
     ) -> scene_model.layout_t:
-        height = max (8.0, float (size_yx_px [0]))
-        width = max (8.0, float (size_yx_px [1]))
-        center = self._normalize_center_yx (
+        return observation_layout_rect(
             center_yx,
             image_shape,
-        )
-        half_height = 0.5 * height
-        half_width = 0.5 * width
-        corner_nw_yx = (float (center [0]) - half_height, float (center [1]) - half_width)
-        corner_se_yx = (float (center [0]) + half_height, float (center [1]) + half_width)
-        return scene_model.layout_t (
-            center,
-            float (min (height, width)),
-            corner_nw_yx,
-            corner_se_yx,
+            size_yx_px,
         )
 
     def build_border_component (
@@ -106,20 +129,3 @@ class observation_layout_geometry_t:
             append_shape_request,
         )
         return scene
-
-    def _normalize_center_yx (
-        self,
-        center_yx: Optional[tuple [float, float]],
-        image_shape: tuple [int, ...],
-    ) -> tuple [float, float]:
-        if center_yx is not None:
-            center_y = float (center_yx [0])
-            center_x = float (center_yx [1])
-            if np.isfinite (center_y) and np.isfinite (center_x):
-                return center_y, center_x
-
-        if len (image_shape) >= 2:
-            h = max (1.0, float (image_shape [0]))
-            w = max (1.0, float (image_shape [1]))
-            return (0.5 * (h - 1.0), 0.5 * (w - 1.0))
-        return (0.0, 0.0)

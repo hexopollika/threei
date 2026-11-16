@@ -2,7 +2,7 @@
 # Licensed under the MIT License
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from math import isfinite
 
 from threei.observation.overlay.domain.compass import (
@@ -17,6 +17,7 @@ from threei.observation.overlay.data_resolver import observation_data_resolver_t
 from threei.observation.overlay.context_provider import observation_context_provider_t
 from threei.observation.overlay.metadata_writer import observation_metadata_writer_t
 import threei.observation.overlay.panel_state as panel_state
+import threei.observation.overlay.scene.palette as scene_palette
 import threei.observation.overlay.render_contracts as render_contracts
 from threei.observation.overlay.scene_manager import (
     observation_scene_manager_t,
@@ -109,6 +110,7 @@ class observation_controller_t (viewer_component_t):
         if self._disposed:
             return
         self._disposed = True
+        type (self).clear (self.viewer)
         self._disconnect_signals ()
         self.build_actions_controller.cleanup ()
         self.settings_controller.cleanup ()
@@ -125,11 +127,11 @@ class observation_controller_t (viewer_component_t):
     def _iter_block_widgets (block_widgets):
         return (
             block_widgets.visible_widget,
+            getattr(block_widgets, "background_widget", None),
             block_widgets.anchor_widget,
             block_widgets.scale_widget,
             block_widgets.offset_x_widget,
             block_widgets.offset_y_widget,
-            getattr (block_widgets, "move_button", None),
         )
 
     @staticmethod
@@ -201,6 +203,25 @@ class observation_controller_t (viewer_component_t):
             normalize_offset_px = self._normalize_block_offset_px,
             status_messages = observation_status_messages_t,
             state_mapper = self._state_mapper (),
+            prepare_active_layer_ui_restore = self._sync_measurement_area_widget_limits_for_layer,
+        )
+
+    @staticmethod
+    def _iter_color_widgets(widgets):
+        color_widgets = getattr(widgets, "color_widgets", None)
+        if color_widgets is None:
+            return ()
+        return (
+            getattr(color_widgets, "measurement_area", None),
+            getattr(color_widgets, "measurement_labels", None),
+            getattr(color_widgets, "compass_axes", None),
+            getattr(color_widgets, "sun_direction", None),
+            getattr(color_widgets, "info", None),
+            getattr(color_widgets, "geometry_coma", None),
+            getattr(color_widgets, "geometry_orbit", None),
+            getattr(color_widgets, "geometry_sun", None),
+            getattr(color_widgets, "geometry_text", None),
+            getattr(color_widgets, "author", None),
         )
 
     def _font_family_resolver (self) -> str:
@@ -245,7 +266,13 @@ class observation_controller_t (viewer_component_t):
     ) -> observation_scene_manager_t:
         return observation_scene_manager_t (
             font_family_resolver = font_family_resolver,
+            text_dpi_resolver=self._observation_canvas_dpi,
         )
+
+    def _observation_canvas_dpi(self) -> float:
+        qt_viewer = getattr(getattr(self.viewer, "window", None), "_qt_viewer", None)
+        canvas = getattr(qt_viewer, "canvas", None)
+        return float(getattr(getattr(canvas, "_scene_canvas", canvas), "dpi", 96.0))
 
     def _create_metadata_writer (self) -> observation_metadata_writer_t:
         return observation_metadata_writer_t (overlay_scene_manager = self.overlay_scene_manager)
@@ -313,6 +340,7 @@ class observation_controller_t (viewer_component_t):
 
     def _create_build_actions_controller (self) -> observation_build_actions_controller_t:
         return observation_build_actions_controller_t (
+            viewer=self.viewer,
             status_widget = self.widgets.status,
             status_messages = observation_status_messages_t,
             is_disposed = lambda: bool (self._disposed),
@@ -342,7 +370,10 @@ class observation_controller_t (viewer_component_t):
             rebuild_measurement_overlays_for_layer = self.build_actions_controller.rebuild_measurement_overlays_for_layer,
             rebuild_author_overlays_for_layer = self.build_actions_controller.rebuild_author_overlays_for_layer,
             rebuild_compass_info_overlays_for_layer = self.build_actions_controller.rebuild_compass_info_overlays_for_layer,
+            rebuild_geometry_overlays_for_layer = self.build_actions_controller.rebuild_geometry_overlays_for_layer,
             normalize_offset_px = self._normalize_block_offset_px,
+            pick_block = self.apply_controller.pick_block,
+            highlight_block = self.apply_controller.highlight_block,
             begin_preview_overlay = self.apply_controller.begin_preview_overlay,
             update_preview_overlay = self.apply_controller.update_preview_overlay,
             end_preview_overlay = self.apply_controller.end_preview_overlay,
@@ -371,6 +402,7 @@ class observation_controller_t (viewer_component_t):
             rebuild_measurement_overlays_for_layer = self.build_actions_controller.rebuild_measurement_overlays_for_layer,
             rebuild_author_overlays_for_layer = self.build_actions_controller.rebuild_author_overlays_for_layer,
             rebuild_compass_info_overlays_for_layer = self.build_actions_controller.rebuild_compass_info_overlays_for_layer,
+            rebuild_geometry_overlays_for_layer = self.build_actions_controller.rebuild_geometry_overlays_for_layer,
             state_mapper = self._state_mapper (),
         )
 
@@ -387,6 +419,51 @@ class observation_controller_t (viewer_component_t):
         if not isinstance (value, panel_state.root_t):
             return
         self._ui_state = self._normalized_ui_state (value)
+
+    def layer_bundle_snapshot_for_layer (self, layer) -> dict | None:
+        layer_adapter = self.layer_ui_state_controller.resolve_image_adapter (layer)
+        if not layer_adapter.is_valid:
+            return None
+        layer_key = str (layer_adapter.layer_key or "")
+        if not layer_key:
+            return None
+        if self.layer_ui_state_controller.active_layer_ui_key () == layer_key:
+            self._sync_current_ui_state_from_widgets ()
+            self.layer_ui_state_controller.remember_layer_ui_state (
+                layer_key,
+                self.current_ui_state (),
+            )
+        snapshot = self.layer_ui_state_controller.layer_ui_state (layer_key)
+        if snapshot is None:
+            return None
+        return {
+            "schema_version": 1,
+            "state": asdict (snapshot),
+        }
+
+    def restore_layer_bundle_snapshot (self, layer, payload: dict) -> None:
+        if not isinstance (payload, dict):
+            return
+        layer_adapter = self.layer_ui_state_controller.resolve_image_adapter (layer)
+        if not layer_adapter.is_valid:
+            return
+        snapshot = _layer_snapshot_from_bundle_payload (payload.get ("state"))
+        if snapshot is None:
+            return
+        layer_key = str (layer_adapter.layer_key or "")
+        if not layer_key:
+            return
+        self.layer_ui_state_controller.set_layer_ui_state (layer_key, snapshot)
+        if getattr (self.viewer.layers.selection, "active", None) is layer_adapter.layer:
+            # Reapply loaded state without remembering the old widgets over it.
+            # Rollback can reinsert a layer that is already active in the viewer.
+            self.block_move_controller.cancel_move_mode ()
+            restored = self.layer_ui_state_controller.apply_active_layer_ui_state (
+                fallback_ui_state = self.current_ui_state (),
+            )
+            self.set_current_ui_state (restored)
+            self._ensure_active_layer_ui_state_initialized (capture_viewport = False)
+            self._sync_overlay_control_state (self.current_ui_state ())
 
     def _sync_current_ui_state_from_widgets (self) -> None:
         self.set_current_ui_state (self._ui_state_from_widgets ())
@@ -434,6 +511,15 @@ class observation_controller_t (viewer_component_t):
                     current_state.measurement_area_width_px,
                     current_state.measurement_area_height_px,
                     current_state.overlay_enabled,
+                    current_state.palette,
+                    current_state.geometry_block,
+                    current_state.geometry_text_scale_pct,
+                    current_state.geometry_weight_pct,
+                    current_state.geometry_info_block,
+                    current_state.ecliptic_block,
+                    current_state.ecliptic_text_scale_pct,
+                    current_state.ecliptic_weight_pct,
+                    current_state.measurement_area_background,
                 )
             )
             self._remember_layer_ui_state (layer_key)
@@ -441,12 +527,17 @@ class observation_controller_t (viewer_component_t):
         measurement_area_height_px, measurement_area_width_px = (
             self._initial_measurement_area_size_yx_for_layer (layer_adapter)
         )
+        measurement_area = self._state_mapper ().resolve_measurement_area_fields (
+            measurement_area_width_px,
+            measurement_area_height_px,
+        )
         initialized_ui_state = panel_state.root_t (
             square_side_px = self.current_ui_state ().square_side_px,
-            measurement_square_side_px = int (min (measurement_area_height_px, measurement_area_width_px)),
+            measurement_square_side_px = measurement_area.square_side_px,
             font_family = self.current_ui_state ().font_family,
             measurement_area_visible = self.current_ui_state ().measurement_area_visible,
             measurement_area_weight_pct = self.current_ui_state ().measurement_area_weight_pct,
+            measurement_area_background=self.current_ui_state().measurement_area_background,
             measurement_text_block = self.current_ui_state ().measurement_text_block,
             compass_block = self.current_ui_state ().compass_block,
             info_block = self.current_ui_state ().info_block,
@@ -456,9 +547,17 @@ class observation_controller_t (viewer_component_t):
             text_scale_pct = self.current_ui_state ().text_scale_pct,
             compass_scale_pct = self.current_ui_state ().compass_scale_pct,
             compass_weight_pct = self.current_ui_state ().compass_weight_pct,
-            measurement_area_width_px = int (measurement_area_width_px),
-            measurement_area_height_px = int (measurement_area_height_px),
+            measurement_area_width_px = measurement_area.width_px,
+            measurement_area_height_px = measurement_area.height_px,
             overlay_enabled = bool (self.current_ui_state ().overlay_enabled),
+            palette = self.current_ui_state ().palette,
+            geometry_block = self.current_ui_state ().geometry_block,
+            geometry_info_block = self.current_ui_state ().geometry_info_block,
+            ecliptic_block = self.current_ui_state().ecliptic_block,
+            ecliptic_text_scale_pct = self.current_ui_state().ecliptic_text_scale_pct,
+            ecliptic_weight_pct = self.current_ui_state().ecliptic_weight_pct,
+            geometry_text_scale_pct = self.current_ui_state ().geometry_text_scale_pct,
+            geometry_weight_pct = self.current_ui_state ().geometry_weight_pct,
             placement_bounds_yx = (
                 self.update_context_controller.current_viewport_bounds_for_layer (
                     layer_adapter,
@@ -489,6 +588,7 @@ class observation_controller_t (viewer_component_t):
         if self._disposed:
             return
         removed_layer = getattr (event, "value", None)
+        self.block_move_controller.on_source_removed(removed_layer)
         removed_adapter = image_layer_adapter_t (removed_layer)
         if not removed_adapter.is_valid:
             return
@@ -556,12 +656,16 @@ class observation_controller_t (viewer_component_t):
         measurement_area_height_px, measurement_area_width_px = (
             self._initial_measurement_area_size_yx_for_layer (layer_adapter)
         )
+        measurement_area = self._state_mapper ().resolve_measurement_area_fields (
+            measurement_area_width_px,
+            measurement_area_height_px,
+        )
         self.set_current_ui_state (
             replace (
                 reset_state,
-                measurement_square_side_px = int (min (measurement_area_height_px, measurement_area_width_px)),
-                measurement_area_width_px = int (measurement_area_width_px),
-                measurement_area_height_px = int (measurement_area_height_px),
+                measurement_square_side_px = measurement_area.square_side_px,
+                measurement_area_width_px = measurement_area.width_px,
+                measurement_area_height_px = measurement_area.height_px,
                 placement_bounds_yx = None,
                 measurement_area_center_yx = None,
             )
@@ -622,28 +726,55 @@ class observation_controller_t (viewer_component_t):
             (self.widgets.square_side_widget, self.settings_controller.on_square_side_changed),
             (self.widgets.text_scale_widget, self.settings_controller.on_text_scale_changed),
             (self.widgets.compass_scale_widget, self.settings_controller.on_compass_scale_changed),
+            (self.widgets.geometry_text_scale_widget, self.settings_controller.on_geometry_text_scale_changed),
+            (self.widgets.geometry_weight_widget, self.settings_controller.on_geometry_weight_changed),
+            (self.widgets.ecliptic_weight_widget, self.settings_controller.on_ecliptic_weight_changed),
+            (self.widgets.ecliptic_text_scale_widget, self.settings_controller.on_ecliptic_text_scale_changed),
+            (self.widgets.ecliptic_block_widgets.visible_widget, self.settings_controller.on_ecliptic_settings_changed),
+            (self.widgets.ecliptic_block_widgets.background_widget, self.settings_controller.on_ecliptic_settings_changed),
+            (self.widgets.ecliptic_block_widgets.scale_widget, self.settings_controller.on_ecliptic_settings_changed),
+            (self.widgets.ecliptic_block_widgets.anchor_widget, self.settings_controller.on_ecliptic_position_changed),
             (self.widgets.compass_weight_widget, self.settings_controller.on_compass_weight_changed),
             (self.widgets.measurement_area_width_widget, self.settings_controller.on_measurement_area_size_changed),
             (self.widgets.measurement_area_height_widget, self.settings_controller.on_measurement_area_size_changed),
             (self.widgets.measurement_area_visible_widget, self.settings_controller.on_measurement_area_visibility_changed),
             (self.widgets.measurement_area_weight_widget, self.settings_controller.on_measurement_area_weight_changed),
-            (self.widgets.measurement_area_move_button, self.block_move_controller.on_measurement_area_move_clicked),
+            (self.widgets.measurement_area_background_widget, self.settings_controller.on_measurement_area_background_changed),
+            (self.widgets.color_widgets.measurement_area, self.settings_controller.on_measurement_area_color_changed),
+            (self.widgets.color_widgets.measurement_labels, self.settings_controller.on_measurement_labels_color_changed),
+            (self.widgets.color_widgets.compass_axes, self.settings_controller.on_compass_axes_color_changed),
+            (self.widgets.color_widgets.sun_direction, self.settings_controller.on_sun_direction_color_changed),
+            (self.widgets.color_widgets.info, self.settings_controller.on_info_color_changed),
+            (self.widgets.color_widgets.geometry_coma, self.settings_controller.on_geometry_coma_color_changed),
+            (self.widgets.color_widgets.geometry_orbit, self.settings_controller.on_geometry_orbit_color_changed),
+            (self.widgets.color_widgets.geometry_sun, self.settings_controller.on_geometry_sun_color_changed),
+            (self.widgets.color_widgets.geometry_text, self.settings_controller.on_geometry_text_color_changed),
+            (self.widgets.color_widgets.author, self.settings_controller.on_author_color_changed),
+            (self.widgets.block_move_button, self.block_move_controller.on_block_move_clicked),
             (self.widgets.measurement_text_block_widgets.visible_widget, self.settings_controller.on_measurement_text_settings_changed),
+            (self.widgets.measurement_text_block_widgets.background_widget, self.settings_controller.on_measurement_text_settings_changed),
             (self.widgets.measurement_text_block_widgets.scale_widget, self.settings_controller.on_measurement_text_settings_changed),
             (self.widgets.measurement_text_block_widgets.anchor_widget, self.settings_controller.on_measurement_text_position_changed),
-            (self.widgets.measurement_text_block_widgets.move_button, self.block_move_controller.on_measurement_text_move_clicked),
             (self.widgets.compass_block_widgets.visible_widget, self.settings_controller.on_compass_settings_changed),
+            (self.widgets.compass_block_widgets.background_widget, self.settings_controller.on_compass_settings_changed),
             (self.widgets.compass_block_widgets.scale_widget, self.settings_controller.on_compass_settings_changed),
             (self.widgets.compass_block_widgets.anchor_widget, self.settings_controller.on_compass_position_changed),
-            (self.widgets.compass_block_widgets.move_button, self.block_move_controller.on_compass_move_clicked),
+            (self.widgets.geometry_block_widgets.visible_widget, self.settings_controller.on_geometry_settings_changed),
+            (self.widgets.geometry_block_widgets.background_widget, self.settings_controller.on_geometry_settings_changed),
+            (self.widgets.geometry_block_widgets.scale_widget, self.settings_controller.on_geometry_settings_changed),
+            (self.widgets.geometry_block_widgets.anchor_widget, self.settings_controller.on_geometry_position_changed),
+            (self.widgets.geometry_info_block_widgets.visible_widget, self.settings_controller.on_geometry_info_settings_changed),
+            (self.widgets.geometry_info_block_widgets.background_widget, self.settings_controller.on_geometry_info_settings_changed),
+            (self.widgets.geometry_info_block_widgets.scale_widget, self.settings_controller.on_geometry_info_settings_changed),
+            (self.widgets.geometry_info_block_widgets.anchor_widget, self.settings_controller.on_geometry_info_position_changed),
             (self.widgets.info_block_widgets.visible_widget, self.settings_controller.on_info_settings_changed),
+            (self.widgets.info_block_widgets.background_widget, self.settings_controller.on_info_settings_changed),
             (self.widgets.info_block_widgets.scale_widget, self.settings_controller.on_info_settings_changed),
             (self.widgets.info_block_widgets.anchor_widget, self.settings_controller.on_info_position_changed),
-            (self.widgets.info_block_widgets.move_button, self.block_move_controller.on_info_move_clicked),
             (self.widgets.author_block_widgets.visible_widget, self.settings_controller.on_author_settings_changed),
+            (self.widgets.author_block_widgets.background_widget, self.settings_controller.on_author_settings_changed),
             (self.widgets.author_block_widgets.scale_widget, self.settings_controller.on_author_settings_changed),
             (self.widgets.author_block_widgets.anchor_widget, self.settings_controller.on_author_position_changed),
-            (self.widgets.author_block_widgets.move_button, self.block_move_controller.on_author_move_clicked),
             (self.widgets.font_widget, self.settings_controller.on_font_changed),
             (self.widgets.author_widget, self.settings_controller.on_author_changed),
             (self.widgets.show_display_line_widget, self.settings_controller.on_show_display_line_changed),
@@ -668,12 +799,18 @@ class observation_controller_t (viewer_component_t):
         self._set_widget_enabled (getattr (self.widgets, "disable_overlay_button", None), overlay_enabled)
         controlled_widgets = (
             getattr (self.widgets, "compass_scale_widget", None),
+            getattr (self.widgets, "geometry_text_scale_widget", None),
+            getattr (self.widgets, "geometry_weight_widget", None),
+            getattr(self.widgets, "ecliptic_weight_widget", None),
+            getattr(self.widgets, "ecliptic_text_scale_widget", None),
             getattr (self.widgets, "compass_weight_widget", None),
             getattr (self.widgets, "measurement_area_width_widget", None),
             getattr (self.widgets, "measurement_area_height_widget", None),
             getattr (self.widgets, "measurement_area_visible_widget", None),
             getattr (self.widgets, "measurement_area_weight_widget", None),
-            getattr (self.widgets, "measurement_area_move_button", None),
+            getattr(self.widgets, "measurement_area_background_widget", None),
+            *self._iter_color_widgets(self.widgets),
+            getattr (self.widgets, "block_move_button", None),
             getattr (self.widgets, "author_widget", None),
             getattr (self.widgets, "show_display_line_widget", None),
         )
@@ -684,6 +821,9 @@ class observation_controller_t (viewer_component_t):
             getattr (self.widgets, "compass_block_widgets", None),
             getattr (self.widgets, "info_block_widgets", None),
             getattr (self.widgets, "author_block_widgets", None),
+            getattr (self.widgets, "geometry_block_widgets", None),
+            getattr (self.widgets, "geometry_info_block_widgets", None),
+            getattr(self.widgets, "ecliptic_block_widgets", None),
         ):
             if block_widgets is None:
                 continue
@@ -736,32 +876,21 @@ class observation_controller_t (viewer_component_t):
             or getattr (current_state, "measurement_square_side_px", self.MEASUREMENT_SQUARE_SIDE_DEFAULT),
             image_shape [1],
         )
+        measurement_area = self._state_mapper ().resolve_measurement_area_fields (
+            width,
+            height,
+        )
         if (
-            int (height) == int (getattr (current_state, "measurement_area_height_px", 0) or 0)
-            and int (width) == int (getattr (current_state, "measurement_area_width_px", 0) or 0)
+            measurement_area.height_px == int (getattr (current_state, "measurement_area_height_px", 0) or 0)
+            and measurement_area.width_px == int (getattr (current_state, "measurement_area_width_px", 0) or 0)
         ):
             return
         self.set_current_ui_state (
-            panel_state.root_t (
-                current_state.square_side_px,
-                measurement_square_side_px = int (min (height, width)),
-                font_family = current_state.font_family,
-                measurement_area_visible = current_state.measurement_area_visible,
-                measurement_area_weight_pct = current_state.measurement_area_weight_pct,
-                measurement_text_block = current_state.measurement_text_block,
-                compass_block = current_state.compass_block,
-                info_block = current_state.info_block,
-                author_block = current_state.author_block,
-                processing_author = current_state.processing_author,
-                placement_bounds_yx = current_state.placement_bounds_yx,
-                measurement_area_center_yx = current_state.measurement_area_center_yx,
-                show_display_line = current_state.show_display_line,
-                text_scale_pct = current_state.text_scale_pct,
-                compass_scale_pct = current_state.compass_scale_pct,
-                compass_weight_pct = current_state.compass_weight_pct,
-                measurement_area_width_px = int (width),
-                measurement_area_height_px = int (height),
-                overlay_enabled = current_state.overlay_enabled,
+            replace (
+                current_state,
+                measurement_square_side_px = measurement_area.square_side_px,
+                measurement_area_width_px = measurement_area.width_px,
+                measurement_area_height_px = measurement_area.height_px,
             )
         )
         self._sync_widgets_from_ui_state (self.current_ui_state ())
@@ -971,11 +1100,121 @@ class observation_controller_t (viewer_component_t):
         )
 
     def current_render_settings (self) -> render_contracts.settings_t:
-        return self.current_ui_state ().to_render_settings ()
+        return self.panel_state_mapper.render_settings (self.current_ui_state ())
 
 
 def setup (viewer):
     return observation_controller_t.setup (viewer)
+
+
+def _layer_snapshot_from_bundle_payload (
+    payload,
+) -> panel_state.layer_snapshot_t | None:
+    if not isinstance (payload, dict):
+        return None
+
+    diagram, geometry_info = _geometry_blocks_from_payload(payload)
+    return panel_state.layer_snapshot_t (
+        square_side_px = int (payload.get ("square_side_px", 256)),
+        measurement_square_side_px = int (
+            payload.get ("measurement_square_side_px", 256),
+        ),
+        font_family = str (payload.get ("font_family", "")),
+        measurement_area_visible = bool (
+            payload.get ("measurement_area_visible", True),
+        ),
+        measurement_area_weight_pct = int (
+            payload.get ("measurement_area_weight_pct", 100),
+        ),
+        measurement_text_block = _block_from_bundle_payload (
+            payload.get ("measurement_text_block"),
+            "top_right",
+        ),
+        compass_block = _block_from_bundle_payload (
+            payload.get ("compass_block"),
+            "top_left",
+        ),
+        info_block = _block_from_bundle_payload (
+            payload.get ("info_block"),
+            "bottom_left",
+        ),
+        author_block = _block_from_bundle_payload (
+            payload.get ("author_block"),
+            "bottom_right",
+        ),
+        target_name_override = str (payload.get ("target_name_override", "")),
+        processing_author = str (payload.get ("processing_author", "")),
+        placement_bounds_yx = _tuple2_yx (payload.get ("placement_bounds_yx")),
+        measurement_area_center_yx = _tuple_yx (
+            payload.get ("measurement_area_center_yx"),
+        ),
+        show_display_line = bool (payload.get ("show_display_line", True)),
+        text_scale_pct = int (payload.get ("text_scale_pct", 100)),
+        compass_scale_pct = int (payload.get ("compass_scale_pct", 100)),
+        geometry_text_scale_pct = int (payload.get ("geometry_text_scale_pct", 100)),
+        geometry_weight_pct = int (payload.get ("geometry_weight_pct", 100)),
+        compass_weight_pct = int (payload.get ("compass_weight_pct", 100)),
+        measurement_area_width_px = _optional_int (
+            payload.get ("measurement_area_width_px"),
+        ),
+        measurement_area_height_px = _optional_int (
+            payload.get ("measurement_area_height_px"),
+        ),
+        overlay_enabled = bool (payload.get ("overlay_enabled", False)),
+        palette = scene_palette.from_mapping (payload.get ("palette")),
+        geometry_block = diagram,
+        geometry_info_block = geometry_info,
+        ecliptic_block = _block_from_bundle_payload(payload.get("ecliptic_block", {"visible": False}), "top_right", True),
+        ecliptic_text_scale_pct = int(payload.get("ecliptic_text_scale_pct", 100)),
+        ecliptic_weight_pct = int(payload.get("ecliptic_weight_pct", 100)),
+        measurement_area_background=bool(payload.get("measurement_area_background", False)),
+    )
+
+
+def _block_from_bundle_payload (
+    payload,
+    default_anchor: str,
+    background_default: bool = False,
+) -> panel_state.block_t:
+    value = payload if isinstance (payload, dict) else {}
+    return panel_state.block_t (
+        visible = bool (value.get ("visible", True)),
+        anchor = str (value.get ("anchor", default_anchor)),
+        scale_pct = int (value.get ("scale_pct", 100)),
+        offset_x_px = int (value.get ("offset_x_px", 0)),
+        offset_y_px = int (value.get ("offset_y_px", 0)),
+        background=bool(value.get("background", background_default)),
+    )
+
+
+def _optional_int (value) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int (value)
+    except Exception:
+        return None
+
+
+def _tuple_yx (value) -> tuple [float, float] | None:
+    if not isinstance (value, (tuple, list)) or len (value) < 2:
+        return None
+    try:
+        return (float (value [0]), float (value [1]))
+    except Exception:
+        return None
+
+
+def _tuple2_yx (
+    value,
+) -> tuple [tuple [float, float], tuple [float, float]] | None:
+    if not isinstance (value, (tuple, list)) or len (value) < 2:
+        return None
+    first = _tuple_yx (value [0])
+    second = _tuple_yx (value [1])
+    if first is None or second is None:
+        return None
+    return (first, second)
 
 
 __all__ = [
@@ -985,3 +1224,24 @@ __all__ = [
 
 
 
+
+
+def _geometry_blocks_from_payload(payload: dict) -> tuple[panel_state.block_t, panel_state.block_t]:
+    diagram = _block_from_bundle_payload(payload.get("geometry_block", {"visible": False}), "bottom_right", True)
+    if "geometry_info_block" in payload:
+        return diagram, _block_from_bundle_payload(payload["geometry_info_block"], "bottom_right")
+    # Old saves positioned a combined diagram/footer. Preserve both visible locations.
+    text_pct = int(payload.get("geometry_text_scale_pct", 100))
+    text_scale = int(payload.get("text_scale_pct", 100)) * text_pct / 10000.0
+    diagram_width = 320 * diagram.scale_pct / 100.0
+    info_width = 340 * text_scale
+    combined_width = max(diagram_width, info_width)
+    right = diagram.anchor.endswith("right")
+    bottom = diagram.anchor.startswith("bottom")
+    info = replace(diagram, scale_pct=text_pct, background=False,
+        offset_x_px=diagram.offset_x_px + round(info_width-combined_width if right else 0) + 4,
+        offset_y_px=diagram.offset_y_px + round(0 if bottom else diagram_width))
+    diagram = replace(diagram,
+        offset_x_px=diagram.offset_x_px + round(diagram_width-combined_width if right else 0),
+        offset_y_px=diagram.offset_y_px - round(40*text_scale if bottom else 0))
+    return diagram, info

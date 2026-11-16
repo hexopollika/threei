@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, List, Optional
 from weakref import WeakKeyDictionary
 
+import napari
 import numpy.typing as npt
 
 from .fits_hdu_panel import fits_hdu_panel_controller_t
@@ -15,7 +16,8 @@ from .fits_services import (
     PathLike,
     fits_hdu_service_t,
 )
-from .plugin_activation import fits_plugin_activation_manager_t
+from .operations import operation_scope, set_operation_host
+from .plugin_activation import activation_viewer, fits_plugin_activation_manager_t
 
 _SERVICE = fits_hdu_service_t()
 _ACTIVATION_MANAGERS: "WeakKeyDictionary[Any, fits_plugin_activation_manager_t]" = WeakKeyDictionary()
@@ -69,10 +71,11 @@ def get_layer_fits_reference(layer: Any) -> Optional[FitsLayerReference]:
     return _SERVICE.get_layer_fits_reference(layer)
 
 
-def fits_hdu_widget():
-    import napari
-
-    viewer = napari.current_viewer()
+def fits_hdu_widget(viewer: napari.Viewer | None = None):
+    if viewer is None:
+        viewer = activation_viewer()
+    if viewer is None:
+        viewer = napari.current_viewer()
     if viewer is None:
         raise RuntimeError("No current napari viewer")
 
@@ -91,14 +94,30 @@ def activate(_ctx = None) -> None:
     viewer = napari.current_viewer()
     if viewer is None:
         return
+    setup_viewer(viewer)
+
+
+def setup_viewer(viewer) -> None:
     if viewer in _ACTIVATION_MANAGERS:
         return
-
     manager = fits_plugin_activation_manager_t.setup(viewer)
     _ACTIVATION_MANAGERS[viewer] = manager
 
 
+def cleanup_viewer(viewer) -> None:
+    set_operation_host(viewer, None)
+    manager = _ACTIVATION_MANAGERS.pop(viewer, None)
+    if manager is not None:
+        manager.cleanup()
+
+
 __all__ = [
+    "calibrate_gmos_file",
+    "validate_layer_preparation",
+    "setup_viewer",
+    "cleanup_viewer",
+    "operation_scope",
+    "set_operation_host",
     "FitsLayerContext",
     "FitsLayerReference",
     "activate",
@@ -109,3 +128,13 @@ __all__ = [
     "load_fits_context",
     "read_fits",
 ]
+
+
+def calibrate_gmos_file(source, destination, *, bias=None, flat=None):
+    from .calibration_export import calibrate_gmos_file as export
+    return export(source, destination, bias=bias, flat=flat)
+
+
+def validate_layer_preparation(layer):
+    from .gmos_calibration import validate_layer_preparation as validate
+    return validate(layer)

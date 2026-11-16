@@ -63,7 +63,11 @@ class observation_target_id_panel_widgets_t:
         cls._configure_check_button (check_button)
         target_id_status = Label (value = '')
 
-        row_children = [target_id_widget, reset_to_fits_button, check_button]
+        row_children = cls.row_widgets(
+            target_id_widget,
+            reset_to_fits_button,
+            check_button,
+        )
         try:
             target_id_row = Container (
                 widgets = row_children,
@@ -82,6 +86,10 @@ class observation_target_id_panel_widgets_t:
             target_id_status = target_id_status,
             reset_to_fits_button = reset_to_fits_button,
         )
+
+    @staticmethod
+    def row_widgets(target_id_widget, reset_to_fits_button, check_button) -> list[Any]:
+        return [target_id_widget, reset_to_fits_button, check_button]
 
     @classmethod
     def _configure_reset_to_fits_button (cls, button: PushButton) -> None:

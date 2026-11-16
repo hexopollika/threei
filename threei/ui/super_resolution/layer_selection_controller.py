@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable
 
-from qtpy.QtCore import Qt
+from qtpy.QtCore import QSignalBlocker, Qt
+from threei.ui.super_resolution.reference_context import context_t
 from qtpy.QtWidgets import QListWidgetItem
 
 
@@ -24,6 +25,7 @@ class super_resolution_layer_selection_controller_t:
         *,
         viewer,
         fits_layer_getter,
+        reference_context: context_t,
         reference_combo,
         layer_list,
         select_all_button,
@@ -34,6 +36,7 @@ class super_resolution_layer_selection_controller_t:
         self._viewer = viewer
         self._fits_layer_getter = fits_layer_getter
         self._reference_combo = reference_combo
+        self._reference_context = reference_context
         self._layer_list = layer_list
         self._select_all_button = select_all_button
         self._clear_all_button = clear_all_button
@@ -50,7 +53,20 @@ class super_resolution_layer_selection_controller_t:
         self._viewer.layers.events.removed.connect (self.refresh_reference_layers)
         self._viewer.layers.selection.events.active.connect (self.refresh_reference_layers)
 
+        self._reference_combo.currentIndexChanged.connect (self._reference_changed)
+        reference_context.add_changed_callback (self._render_reference)
         self.refresh_reference_layers ()
+
+    def _reference_changed (self, index: int) -> None:
+        layers = self._runtime.reference_layers
+        self._reference_context.set_reference_layer (layers[index] if 0 <= index < len (layers) else None)
+
+    def _render_reference (self) -> None:
+        layer = self._reference_context.reference_layer
+        layers = self._runtime.reference_layers
+        blocker = QSignalBlocker (self._reference_combo)
+        self._reference_combo.setCurrentIndex (layers.index (layer) if layer in layers else -1)
+        del blocker
 
     @property
     def reference_layers (self):
@@ -61,9 +77,9 @@ class super_resolution_layer_selection_controller_t:
         order = {id (layer): i for i, layer in enumerate (self._viewer.layers)}
         for i in range (self._layer_list.count ()):
             item = self._layer_list.item (i)
-            if item.checkState () != Qt.Checked:
+            if item.checkState () != Qt.CheckState.Checked:
                 continue
-            layer_key = item.data (Qt.UserRole)
+            layer_key = item.data (Qt.ItemDataRole.UserRole)
             if layer_key is None:
                 continue
             layer = self._runtime.layers_by_key.get (str (layer_key))
@@ -75,9 +91,20 @@ class super_resolution_layer_selection_controller_t:
         layers.sort (key = lambda layer: order.get (id (layer), 10**9))
         return layers
 
+    def restore_selection(self, layers, reference) -> None:
+        self._runtime.checks_user_modified = True
+        self._runtime.checked_keys = {str(id(layer)) for layer in layers}
+        self.refresh_reference_layers()
+        if reference in self._runtime.reference_layers:
+            self._reference_context.set_reference_layer (reference)
+
     def add_selection_changed_callback (self, callback: Callable[[int], None]) -> None:
         if callback not in self._selection_changed_callbacks:
             self._selection_changed_callbacks.append (callback)
+
+    def remove_selection_changed_callback(self, callback: Callable[[int], None]) -> None:
+        if callback in self._selection_changed_callbacks:
+            self._selection_changed_callbacks.remove(callback)
 
     def on_select_all_clicked (self, checked = False) -> None:
         self._set_checked_ids (True)
@@ -112,11 +139,11 @@ class super_resolution_layer_selection_controller_t:
             layer_key = str (id (layer))
             item = QListWidgetItem (layer.name)
             item.setFlags (
-                item.flags () | Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable
+                item.flags () | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
             )
             is_checked = default_all or (layer_key in self._runtime.checked_keys)
-            item.setCheckState (Qt.Checked if is_checked else Qt.Unchecked)
-            item.setData (Qt.UserRole, layer_key)
+            item.setCheckState (Qt.CheckState.Checked if is_checked else Qt.CheckState.Unchecked)
+            item.setData (Qt.ItemDataRole.UserRole, layer_key)
             self._layer_list.addItem (item)
         self._layer_list.blockSignals (False)
         self._runtime.updating_layer_list = False
@@ -125,10 +152,7 @@ class super_resolution_layer_selection_controller_t:
             self._runtime.checked_keys = set (self._runtime.layers_by_key.keys ())
 
         selected = self.checked_fits_layers ()
-        previous = None
-        current_index = self._reference_combo.currentIndex ()
-        if self._runtime.reference_layers and 0 <= current_index < len (self._runtime.reference_layers):
-            previous = self._runtime.reference_layers [current_index]
+        previous = self._reference_context.reference_layer
 
         self._runtime.reference_layers = list (selected)
         self._reference_combo.blockSignals (True)
@@ -147,7 +171,8 @@ class super_resolution_layer_selection_controller_t:
                     if active in self._runtime.reference_layers
                     else 0
                 )
-            self._reference_combo.setCurrentIndex (idx)
+            self._reference_context.set_reference_layer (self._runtime.reference_layers [idx])
+            self._render_reference ()
             self._run_button.setEnabled (len (selected) >= 2)
             if len (selected) >= 2:
                 self._status_label.setText (
@@ -158,6 +183,8 @@ class super_resolution_layer_selection_controller_t:
                     f"Select at least 2 FITS layers in Target MFSR list (now: {len (selected)})."
                 )
         else:
+            self._reference_context.set_reference_layer (None)
+            self._render_reference ()
             self._run_button.setEnabled (False)
             if fits_layers:
                 self._status_label.setText ("Select at least 2 FITS layers in Target MFSR list.")
@@ -176,12 +203,12 @@ class super_resolution_layer_selection_controller_t:
     def on_layer_item_changed (self, item) -> None:
         if self._disposed or self._runtime.updating_layer_list:
             return
-        layer_key = item.data (Qt.UserRole)
+        layer_key = item.data (Qt.ItemDataRole.UserRole)
         if layer_key is None:
             return
         self._runtime.checks_user_modified = True
         layer_key = str (layer_key)
-        if item.checkState () == Qt.Checked:
+        if item.checkState () == Qt.CheckState.Checked:
             self._runtime.checked_keys.add (layer_key)
         else:
             self._runtime.checked_keys.discard (layer_key)
@@ -191,6 +218,8 @@ class super_resolution_layer_selection_controller_t:
         if self._disposed:
             return
         self._disposed = True
+        self._reference_combo.currentIndexChanged.disconnect (self._reference_changed)
+        self._reference_context.remove_changed_callback (self._render_reference)
         try:
             self._layer_list.itemChanged.disconnect (self.on_layer_item_changed)
         except Exception:

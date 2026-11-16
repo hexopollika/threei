@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from threei.ui.observation.font_manager import observation_font_manager_t
+from threei.observation.overlay.scene.palette import palette_t
 
 
 @dataclass(slots=True)
@@ -12,6 +13,7 @@ class observation_panel_block_defaults_t:
     scale_pct: int = 100
     offset_x: int = 0
     offset_y: int = 0
+    background: bool = False
 
 
 @dataclass(slots=True)
@@ -28,6 +30,7 @@ class observation_panel_defaults_t:
     measurement_area_height_px: int | None = None
     measurement_area_visible: bool = True
     measurement_area_weight_pct: int = 100
+    measurement_area_background: bool = False
     measurement_text: observation_panel_block_defaults_t = field(
         default_factory=observation_panel_block_defaults_t
     )
@@ -39,6 +42,19 @@ class observation_panel_defaults_t:
     )
     author_block: observation_panel_block_defaults_t = field(
         default_factory=observation_panel_block_defaults_t
+    )
+    ecliptic: observation_panel_block_defaults_t = field(
+        default_factory=lambda: observation_panel_block_defaults_t(visible=False, anchor="top_right", background=True))
+    ecliptic_text_scale_pct: int = 100
+    ecliptic_weight_pct: int = 100
+    geometry_text_scale_pct: int = 100
+    geometry_weight_pct: int = 100
+    palette: palette_t = field(default_factory=palette_t)
+    geometry_info: observation_panel_block_defaults_t = field(
+        default_factory=lambda: observation_panel_block_defaults_t(visible=False, anchor="bottom_right")
+    )
+    geometry: observation_panel_block_defaults_t = field(
+        default_factory=lambda: observation_panel_block_defaults_t(visible=False, anchor="bottom_right", background=True)
     )
 
 

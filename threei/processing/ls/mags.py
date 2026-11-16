@@ -476,6 +476,8 @@ def _compute_classic_ls_backend(rotation_request: _mags_rotation_request_t) -> n
 def _rotate_source_window(rotation_request: _mags_rotation_request_t) -> np.ndarray:
     request = rotation_request.request
     source = as_scientific_float_array(request.image)
+    if source.ndim != 2 or source.size == 0 or not np.isfinite(source).all():
+        raise ValueError("LS requires a non-empty finite 2D image; NaN/Inf masks are not supported")
     window = normalize_output_window_yx(request.output_window_yx, source.shape)
     if window is None:
         window = (0, int(source.shape[-2]), 0, int(source.shape[-1]))

@@ -128,6 +128,7 @@ class display_manager_t (viewer_component_t):
         self,
         source_layer: Image,
         tool_type: str,
+        restore_state: dict | None = None,
     ) -> display_tool_record_t:
         source_adapter = image_layer_adapter_t (source_layer)
         source_layer_id = source_adapter.layer_key
@@ -151,6 +152,9 @@ class display_manager_t (viewer_component_t):
             base_layer_getter = lambda: record.source_layer,
             preview_size_getter = lambda: record.preview_size,
         )
+        if restore_state is not None:
+            record.widget._pipeline_panel.controller.session_restoring = True
+            record.widget._pipeline_panel.controller.session_idle = True
         record.dock = self.viewer.window.add_dock_widget (
             record.widget,
             area = "right",
@@ -166,8 +170,9 @@ class display_manager_t (viewer_component_t):
             pass
 
         self._records_by_key [key] = record
-        self._activate_preview_target (record)
-        self._refresh_record (record)
+        if restore_state is None:
+            self._activate_preview_target (record)
+            self._refresh_record (record)
         return record
 
     def cleanup (self):

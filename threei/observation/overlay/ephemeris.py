@@ -2,7 +2,9 @@
 # Licensed under the MIT License
 from __future__ import annotations
 
-from dataclasses import dataclass
+from threei.observation.geometry import geometry_t
+from threei.observation import ephemeris_snapshot
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 from threei.observation.overlay.debug import observation_debug_reporter_t
@@ -29,6 +31,8 @@ class observation_ephemeris_resolution_t:
     failed_observer_attempts: tuple [str, ...] = ()
     timings_ms: tuple [tuple [str, float], ...] = ()
     status: str = ""
+    geometry: geometry_t | None = None
+    geometry_reason: str = ""
 
 
 @dataclass (slots = True, frozen = True)
@@ -47,6 +51,7 @@ class observation_ephemeris_resolver_t:
         debug_reporter: observation_debug_reporter_t | None = None,
         target_name_override_getter: Callable[[], Any] | None = None,
         ephemeris_result_callback: Callable[..., Any] | None = None,
+        geometry_requested_getter: Callable[[], bool] | None = None,
     ):
         self._ephemeris_provider = (
             ephemeris_provider
@@ -63,8 +68,18 @@ class observation_ephemeris_resolver_t:
             if isinstance (debug_reporter, observation_debug_reporter_t)
             else observation_debug_reporter_t ()
         )
+        self._geometry_requested_getter = geometry_requested_getter
         self._target_name_override_getter = target_name_override_getter if callable (target_name_override_getter) else None
         self._ephemeris_result_callback = ephemeris_result_callback if callable (ephemeris_result_callback) else None
+
+    def cached_resolution_with_fallback(self, context, headers: list, layer_adapter) -> observation_ephemeris_resolution_t:
+        job = self.build_job(context, headers, layer_adapter)
+        cached = self.cached_resolution_for_job(job)
+        if cached is not None:
+            return cached
+        return observation_ephemeris_resolution_t(
+            job.target_distance_au, job.target_heliocentric_distance_au, None, None, "", "",
+        )
 
     def resolve_with_fallback (
         self,
@@ -77,11 +92,19 @@ class observation_ephemeris_resolver_t:
             headers,
             layer_adapter,
         )
-        return self.resolve_job (
+        resolution = self.resolve_job (
             job,
             report_result = True,
             report_debug = True,
         )
+        if job.request is not None and isinstance(self._ephemeris_provider, cached_ephemeris_provider_t):
+            result = self._ephemeris_provider.cached_result_for(job.request)
+            if result is not None:
+                payload = ephemeris_snapshot.snapshot(job.request, result)
+                setter = getattr(layer_adapter, "metadata_set", None)
+                if payload is not None and callable(setter):
+                    setter(ephemeris_snapshot.METADATA_KEY, payload)
+        return resolution
 
     def build_job (
         self,
@@ -101,6 +124,12 @@ class observation_ephemeris_resolver_t:
             hdu_index = self._safe_int (layer_adapter.metadata_get ("fits_hdu_index", -1), default = -1),
         )
         resolved_request = self._apply_target_name_override (request)
+        if resolved_request is not None and self._geometry_requested_getter is not None:
+            resolved_request = replace(resolved_request, include_geometry=bool(self._geometry_requested_getter()))
+        if resolved_request is not None and isinstance(self._ephemeris_provider, cached_ephemeris_provider_t):
+            saved = ephemeris_snapshot.restore(resolved_request, layer_adapter.metadata_get(ephemeris_snapshot.METADATA_KEY, None))
+            if saved is not None:
+                self._ephemeris_provider.restore_saved(resolved_request, saved)
         return observation_ephemeris_job_t (
             resolved_request,
             target_distance_au,
@@ -182,6 +211,8 @@ class observation_ephemeris_resolver_t:
             resolved_failed_observer_attempts,
             resolved_timings_ms,
             resolved_status,
+            result.geometry,
+            result.geometry_reason,
         )
 
     def cached_resolution_for_job (
@@ -215,6 +246,8 @@ class observation_ephemeris_resolver_t:
             tuple (getattr (result, "failed_observer_attempts", ()) or ()),
             tuple (getattr (result, "timings_ms", ()) or ()),
             str (getattr (result, "status", "") or ""),
+            result.geometry,
+            result.geometry_reason,
         )
 
     def safe_target_name_override (self) -> str:
@@ -278,6 +311,7 @@ class observation_ephemeris_resolver_t:
             resolved_observer_horizons_location_id,
             resolved_fits_path,
             resolved_hdu_index,
+            request.include_geometry,
         )
 
     def _safe_int (self, value, *, default: int) -> int:

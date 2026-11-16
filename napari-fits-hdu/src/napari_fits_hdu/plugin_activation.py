@@ -2,6 +2,14 @@
 # Licensed under the MIT License
 from __future__ import annotations
 
+from contextvars import ContextVar
+
+_widget_viewer: ContextVar = ContextVar("fits_widget_viewer", default=None)
+
+
+def activation_viewer():
+    return _widget_viewer.get()
+
 
 class fits_plugin_activation_manager_t:
     def __init__(self, viewer):
@@ -44,6 +52,7 @@ class fits_plugin_activation_manager_t:
         if "fits_path" not in metadata:
             return
 
+        token = _widget_viewer.set(self.viewer)
         try:
             self.viewer.window.add_plugin_dock_widget(
                 plugin_name = "napari-fits-hdu",
@@ -53,3 +62,5 @@ class fits_plugin_activation_manager_t:
             self.viewer.layers.selection.active = layer
         except Exception:
             return
+        finally:
+            _widget_viewer.reset(token)

@@ -22,12 +22,14 @@ from threei.ui.filters.ls.classic_runtime import (
 from threei.ui.filters.ls.display import contrast_limits_for
 from threei.ui.filters.ls.extra_layers import ls_extra_layer_manager_t
 from threei.ui.filters.ls.mags import compute_mags_image
+from threei.processing.ls.mags_forward_runtime import runtime_t as mags_runtime_t
+from threei.ui.filters.ls.highlight import mags_highlight_manager_t
 from threei.ui.filters.ls.params import _ls_request_params_t
-from threei.ui.derived_image.widget_controller import (
+from threei.ui.derived_image.contracts import (
     derived_image_compute_request_t,
     derived_image_compute_result_t,
-    derived_image_widget_controller_t,
 )
+from threei.ui.derived_image.result_controller import result_domain_widget_controller_t
 from threei.ui.layers.metadata_policy import derived_image_metadata_from_source
 from threei.ui.layers import (
     image_layer_adapter_t,
@@ -35,11 +37,11 @@ from threei.ui.layers import (
 )
 
 
-class ls_widget_controller_t(derived_image_widget_controller_t):
+class ls_widget_controller_t(result_domain_widget_controller_t):
     _ROI_MODE_KEY = "_ls_roi_mode"
     _ROI_MODE_VIEWPORT = "viewport"
-    _MODE_PREVIEW = derived_image_widget_controller_t.PREVIEW_MODE
-    _MODE_ROI = derived_image_widget_controller_t.ROI_MODE
+    _MODE_PREVIEW = result_domain_widget_controller_t.PREVIEW_MODE
+    _MODE_ROI = result_domain_widget_controller_t.ROI_MODE
     VIEWPORT_PREVIEW_DEBOUNCE_MS = 120
     PARAMETER_ROI_DEBOUNCE_MS = 500
 
@@ -48,6 +50,11 @@ class ls_widget_controller_t(derived_image_widget_controller_t):
         self.runtime_full = ls_classic_runtime_t(max_workers=2)
         self.runtime_preview = ls_classic_runtime_t(max_workers=2)
         self.runtime_roi = ls_classic_runtime_t(max_workers=2)
+        self.mags_runtime = mags_runtime_t()
+        try:
+            self.mags_highlights = mags_highlight_manager_t.get(self.viewer)
+        except TypeError:
+            self.mags_highlights = None
         self.debounce_timer.setInterval(self.PARAMETER_ROI_DEBOUNCE_MS)
         self._latest_roi_applied_seq = 0
         self._ls_cleanup_done = False
@@ -60,6 +67,7 @@ class ls_widget_controller_t(derived_image_widget_controller_t):
         )
 
     def mark_base_dirty(self):
+        self.mags_runtime.invalidate()
         with self.state_lock:
             self.filter_state.invalidate_all()
             self._roi_display_state.invalidate()
@@ -133,6 +141,7 @@ class ls_widget_controller_t(derived_image_widget_controller_t):
                 work_center=work_center,
                 output_window_yx=output_window,
                 rotation_backend=rotation_backend.used,
+                runtime=self.mags_runtime,
             )
             metadata = self._result_metadata(
                 output_window,
@@ -226,6 +235,7 @@ class ls_widget_controller_t(derived_image_widget_controller_t):
             computed_clip_limits,
             contrast_mode=params.contrast_mode,
         )
+        contrast_limits_range_seed = contrast_limits
 
         if cached_clip_limits is None:
             with self.state_lock:
@@ -239,6 +249,7 @@ class ls_widget_controller_t(derived_image_widget_controller_t):
         return {
             "image": image,
             "contrast_limits": contrast_limits,
+            "contrast_limits_range_seed": contrast_limits_range_seed,
             "metadata": self._result_metadata(
                 output_window,
                 params,
@@ -255,13 +266,21 @@ class ls_widget_controller_t(derived_image_widget_controller_t):
         self.runtime_full.close()
         self.runtime_preview.close()
         self.runtime_roi.close()
+        self.mags_runtime.cleanup()
         self.extra_layers.cleanup()
 
     def _apply(self, result):
         if getattr(self, "_disposed", False):
             return
         stable_result = self._stable_result(result)
-        super()._apply(stable_result)
+        layer = self.viewer.layers[self.output_name] if self.output_name in self.viewer.layers else None
+        if self.mags_highlights is not None:
+            self.mags_highlights.begin_update(layer)
+        try:
+            super()._apply(stable_result)
+        finally:
+            if self.mags_highlights is not None:
+                self.mags_highlights.end_update(layer)
         if str(stable_result.mode) != "full":
             return
         with self.state_lock:
@@ -275,6 +294,14 @@ class ls_widget_controller_t(derived_image_widget_controller_t):
             pass
         source_layer = self.current_base_layer() or self.base_layer
         self.extra_layers.sync_result_layers(source_layer, stable_result)
+
+    def _after_output_layer_update(self, out_layer, result, mode: str) -> None:
+        super()._after_output_layer_update(out_layer, result, mode)
+        if self.mags_highlights is not None:
+            self.mags_highlights.sync(out_layer, result.get("mags_highlight"), result.preview_window)
+        if mode == self.FULL_MODE:
+            with self.state_lock:
+                self._roi_display_state.invalidate()
 
     def _accept_result_locked(self, result, mode: str, seq: int) -> bool:
         del result
@@ -325,11 +352,9 @@ class ls_widget_controller_t(derived_image_widget_controller_t):
             out_layer.metadata = source_metadata
         self._apply_result_metadata(out_layer, result, source_metadata)
         self._configure_roi_bounding_box(out_layer, visible=True)
-        if update_result.created and not update_result.replaced:
-            if contrast_limits is not None:
-                self._apply_contrast_limits(out_layer, contrast_limits)
 
         self._refresh_output_layer(out_layer)
+        self._after_output_layer_update(out_layer, result, mode)
         self.on_output_layer(out_layer)
         return True
 
@@ -634,7 +659,8 @@ class ls_widget_controller_t(derived_image_widget_controller_t):
     def _provenance_summary(params: _ls_request_params_t, rotation_backend) -> str:
         del rotation_backend
         if str(params.mode) == "ghost_aware":
-            return f"LS (MAGS) {float(params.angle):g} deg"
+            label = f"MAGS {params.mags_output_mode}" if params.mags_generation == "v3" else "MAGS legacy v2"
+            return f"LS ({label}) {float(params.angle):g} deg"
         return f"LS {float(params.angle):g} deg"
 
     @staticmethod

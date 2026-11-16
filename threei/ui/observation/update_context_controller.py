@@ -5,10 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import isfinite
 from time import perf_counter
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import threei.observation.overlay.scene_model as scene_model
 import threei.observation.overlay.update_context as update_context
+from threei.observation.overlay.scene.layout_geometry import observation_layout_rect
 from threei.ui.common.viewport import layer_canvas_viewport_bounds_yx, layer_viewport_bounds_yx
 from threei.ui.layers import image_layer_adapter_t
 from threei.ui.observation.runtime_store import observation_runtime_store_t
@@ -18,29 +19,37 @@ if TYPE_CHECKING:
 
 
 @dataclass (slots = True, frozen = True)
-class _layout_shape_t:
+class layout_shape_t:
     observation_layout: scene_model.layout_t
     measurement_area_geometry: scene_model.layout_t
     image_shape: tuple [int, ...]
     viewport_context: update_context.viewport_t
     placement_bounds_yx: tuple [tuple [float, float], tuple [float, float]] | None
 
-    def as_legacy_tuple (
-        self,
-    ) -> tuple [
-        scene_model.layout_t,
-        scene_model.layout_t,
-        tuple [int, ...],
-        update_context.viewport_t,
-        tuple [tuple [float, float], tuple [float, float]] | None,
-    ]:
-        return (
-            self.observation_layout,
-            self.measurement_area_geometry,
-            self.image_shape,
-            self.viewport_context,
-            self.placement_bounds_yx,
-        )
+
+@dataclass (slots = True, frozen = True)
+class viewport_input_t:
+    layer: object
+    image_shape: tuple [int, ...]
+    fallback_center_yx: tuple [float, float]
+    image_bounds_yx: tuple [tuple [float, float], tuple [float, float]]
+    image_shape_yx: tuple [int, int]
+    camera_zoom: float
+    canvas_size_px: tuple [float, float]
+    canvas_viewport_bounds: Any = None
+    camera_viewport_bounds: Any = None
+    camera_center_yx: tuple [float, float] | None = None
+
+
+@dataclass (slots = True, frozen = True)
+class viewport_plan_t:
+    center_yx: tuple [float, float]
+    visible_bounds_yx: tuple [tuple [float, float], tuple [float, float]]
+    viewport_size_px: tuple [float, float]
+    image_shape_yx: tuple [int, int]
+    image_bounds_yx: tuple [tuple [float, float], tuple [float, float]]
+    camera_zoom: float
+    data_per_screen_px_yx: tuple [float, float]
 
 
 class observation_update_context_controller_t:
@@ -91,35 +100,6 @@ class observation_update_context_controller_t:
         )
         self._runtime_store = runtime_store if isinstance(runtime_store, observation_runtime_store_t) else None
 
-    def resolve_layout_and_shape (
-        self,
-        layer_adapter: image_layer_adapter_t,
-        square_side_px: Optional[float] = None,
-        measurement_square_side_px: Optional[float] = None,
-        measurement_area_width_px: Optional[float] = None,
-        measurement_area_height_px: Optional[float] = None,
-        timings_ms: Optional[list [tuple [str, float]]] = None,
-    ) -> Optional[
-        tuple [
-            scene_model.layout_t,
-            scene_model.layout_t,
-            tuple [int, ...],
-            update_context.viewport_t,
-            tuple [tuple [float, float], tuple [float, float]] | None,
-        ]
-    ]:
-        layout_shape = self._resolve_layout_shape (
-            layer_adapter,
-            square_side_px,
-            measurement_square_side_px,
-            measurement_area_width_px,
-            measurement_area_height_px,
-            timings_ms,
-        )
-        if layout_shape is None:
-            return None
-        return layout_shape.as_legacy_tuple ()
-
     def _resolve_layout_shape (
         self,
         layer_adapter: image_layer_adapter_t,
@@ -128,7 +108,7 @@ class observation_update_context_controller_t:
         measurement_area_width_px: Optional[float] = None,
         measurement_area_height_px: Optional[float] = None,
         timings_ms: Optional[list [tuple [str, float]]] = None,
-    ) -> _layout_shape_t | None:
+    ) -> layout_shape_t | None:
         if not layer_adapter.is_valid:
             return None
         image_shape_started_at = perf_counter ()
@@ -201,15 +181,14 @@ class observation_update_context_controller_t:
             resolved_measurement_area_fallback_center_yx,
         )
         measurement_area_geometry_started_at = perf_counter ()
-        measurement_area_geometry = self._overlay_scene_manager.build_observation_layout_rect (
+        measurement_area_geometry = observation_layout_rect (
             measurement_area_center_yx,
             image_shape,
-            height_px = float (measurement_height),
-            width_px = float (measurement_width),
+            (float (measurement_height), float (measurement_width)),
         )
         if timings_ms is not None:
             timings_ms.append (("prepare.measurement_area_geometry", self._elapsed_ms (measurement_area_geometry_started_at)))
-        return _layout_shape_t (
+        return layout_shape_t (
             observation_layout,
             measurement_area_geometry,
             image_shape,
@@ -348,60 +327,113 @@ class observation_update_context_controller_t:
         layer_adapter: image_layer_adapter_t,
         image_shape: tuple [int, ...],
     ) -> update_context.viewport_t:
-        normalized_fallback_center = self._preferred_overlay_center_yx (
+        viewport_input = self._resolve_viewport_input (
             layer_adapter,
             image_shape,
         )
-        fallback_bounds = self._image_bounds_yx (image_shape)
-        image_shape_yx = self._image_shape_yx (image_shape)
-        zoom = self._current_camera_zoom ()
-        canvas_size_px = self._current_canvas_size_px ()
-        viewport_bounds = layer_canvas_viewport_bounds_yx (
+        viewport_plan = self._plan_viewport_context (viewport_input)
+        return self._viewport_context_from_plan (viewport_plan)
+
+    def _resolve_viewport_input (
+        self,
+        layer_adapter: image_layer_adapter_t,
+        image_shape: tuple [int, ...],
+    ) -> viewport_input_t:
+        canvas_viewport_bounds = layer_canvas_viewport_bounds_yx (
             self._viewer,
             layer_adapter.layer,
             image_shape,
         )
-        if viewport_bounds is None:
-            viewport_bounds = layer_viewport_bounds_yx (
+        camera_viewport_bounds = None
+        if canvas_viewport_bounds is None:
+            camera_viewport_bounds = layer_viewport_bounds_yx (
                 self._viewer,
                 layer_adapter.layer,
                 image_shape,
             )
+        return viewport_input_t (
+            layer_adapter.layer,
+            image_shape,
+            self._preferred_overlay_center_yx (
+                layer_adapter,
+                image_shape,
+            ),
+            self._image_bounds_yx (image_shape),
+            self._image_shape_yx (image_shape),
+            self._current_camera_zoom (),
+            self._current_canvas_size_px (),
+            canvas_viewport_bounds,
+            camera_viewport_bounds,
+            self._current_camera_center_yx (),
+        )
+
+    def _plan_viewport_context (
+        self,
+        viewport_input: viewport_input_t,
+    ) -> viewport_plan_t:
+        viewport_bounds = (
+            viewport_input.canvas_viewport_bounds
+            if viewport_input.canvas_viewport_bounds is not None
+            else viewport_input.camera_viewport_bounds
+        )
         if viewport_bounds is not None:
-            center_data_yx = self._clamped_point_yx (
-                viewport_bounds.center_yx,
-                fallback_bounds,
-                normalized_fallback_center,
+            return self._viewport_plan_from_bounds (
+                viewport_input,
+                viewport_bounds,
             )
-            visible_bounds = self._clamped_bounds_yx (
-                bounds_yx = viewport_bounds.visible_bounds_yx,
-                image_bounds_yx = fallback_bounds,
-                fallback = fallback_bounds,
-            )
-            return update_context.viewport_t (
-                center_data_yx,
-                visible_bounds,
-                viewport_bounds.viewport_size_px,
-                camera_zoom = float (zoom),
-                data_per_screen_px_yx = viewport_bounds.data_per_screen_px_yx,
-                image_shape_yx = image_shape_yx,
-                image_bounds_yx = fallback_bounds,
-            )
-        center_world_yx = self._current_camera_center_yx ()
+        if viewport_input.camera_center_yx is None:
+            return self._fallback_viewport_plan (viewport_input)
+        return self._camera_model_viewport_plan (viewport_input)
+
+    def _viewport_plan_from_bounds (
+        self,
+        viewport_input: viewport_input_t,
+        viewport_bounds,
+    ) -> viewport_plan_t:
+        center_data_yx = self._clamped_point_yx (
+            viewport_bounds.center_yx,
+            viewport_input.image_bounds_yx,
+            viewport_input.fallback_center_yx,
+        )
+        visible_bounds = self._clamped_bounds_yx (
+            bounds_yx = viewport_bounds.visible_bounds_yx,
+            image_bounds_yx = viewport_input.image_bounds_yx,
+            fallback = viewport_input.image_bounds_yx,
+        )
+        return viewport_plan_t (
+            center_data_yx,
+            visible_bounds,
+            viewport_bounds.viewport_size_px,
+            viewport_input.image_shape_yx,
+            viewport_input.image_bounds_yx,
+            float (viewport_input.camera_zoom),
+            viewport_bounds.data_per_screen_px_yx,
+        )
+
+    def _fallback_viewport_plan (
+        self,
+        viewport_input: viewport_input_t,
+    ) -> viewport_plan_t:
+        return viewport_plan_t (
+            viewport_input.fallback_center_yx,
+            viewport_input.image_bounds_yx,
+            viewport_input.canvas_size_px,
+            viewport_input.image_shape_yx,
+            viewport_input.image_bounds_yx,
+            float (viewport_input.camera_zoom),
+            self._fallback_data_per_screen_px_yx (viewport_input.camera_zoom),
+        )
+
+    def _camera_model_viewport_plan (
+        self,
+        viewport_input: viewport_input_t,
+    ) -> viewport_plan_t:
+        center_world_yx = viewport_input.camera_center_yx
         if center_world_yx is None:
-            resolved_camera_zoom = float (zoom)
-            data_per_screen_px_yx = self._fallback_data_per_screen_px_yx (zoom)
-            return update_context.viewport_t (
-                normalized_fallback_center,
-                fallback_bounds,
-                canvas_size_px,
-                image_shape_yx,
-                fallback_bounds,
-                resolved_camera_zoom,
-                data_per_screen_px_yx,
-            )
-        half_h_world = 0.5 * float (canvas_size_px [0]) / float (zoom)
-        half_w_world = 0.5 * float (canvas_size_px [1]) / float (zoom)
+            return self._fallback_viewport_plan (viewport_input)
+
+        half_h_world = 0.5 * float (viewport_input.canvas_size_px [0]) / float (viewport_input.camera_zoom)
+        half_w_world = 0.5 * float (viewport_input.canvas_size_px [1]) / float (viewport_input.camera_zoom)
         top_left_world = (
             float (center_world_yx [0]) - float (half_h_world),
             float (center_world_yx [1]) - float (half_w_world),
@@ -411,49 +443,62 @@ class observation_update_context_controller_t:
             float (center_world_yx [1]) + float (half_w_world),
         )
         center_data_yx = self._world_yx_to_layer_data_yx (
-            layer = layer_adapter.layer,
+            layer = viewport_input.layer,
             world_yx = center_world_yx,
-            fallback = normalized_fallback_center,
+            fallback = viewport_input.fallback_center_yx,
         )
         center_data_yx = self._clamped_point_yx (
             center_data_yx,
-            fallback_bounds,
-            normalized_fallback_center,
+            viewport_input.image_bounds_yx,
+            viewport_input.fallback_center_yx,
         )
         top_left_data_yx = self._world_yx_to_layer_data_yx (
-            layer = layer_adapter.layer,
+            layer = viewport_input.layer,
             world_yx = top_left_world,
-            fallback = fallback_bounds [0],
+            fallback = viewport_input.image_bounds_yx [0],
         )
         bottom_right_data_yx = self._world_yx_to_layer_data_yx (
-            layer = layer_adapter.layer,
+            layer = viewport_input.layer,
             world_yx = bottom_right_world,
-            fallback = fallback_bounds [1],
+            fallback = viewport_input.image_bounds_yx [1],
         )
         visible_bounds = self._normalized_bounds_yx (
             top_left_yx = top_left_data_yx,
             bottom_right_yx = bottom_right_data_yx,
-            fallback = fallback_bounds,
+            fallback = viewport_input.image_bounds_yx,
         )
         data_per_screen_px_yx = self._data_per_screen_px_yx (
             bounds_yx = visible_bounds,
-            viewport_size_px = canvas_size_px,
-            fallback_zoom = zoom,
+            viewport_size_px = viewport_input.canvas_size_px,
+            fallback_zoom = viewport_input.camera_zoom,
         )
         visible_bounds = self._clamped_bounds_yx (
             bounds_yx = visible_bounds,
-            image_bounds_yx = fallback_bounds,
-            fallback = fallback_bounds,
+            image_bounds_yx = viewport_input.image_bounds_yx,
+            fallback = viewport_input.image_bounds_yx,
         )
-        resolved_camera_zoom = float (zoom)
-        return update_context.viewport_t (
+        return viewport_plan_t (
             center_data_yx,
             visible_bounds,
-            canvas_size_px,
-            image_shape_yx,
-            fallback_bounds,
-            resolved_camera_zoom,
+            viewport_input.canvas_size_px,
+            viewport_input.image_shape_yx,
+            viewport_input.image_bounds_yx,
+            float (viewport_input.camera_zoom),
             data_per_screen_px_yx,
+        )
+
+    @staticmethod
+    def _viewport_context_from_plan (
+        viewport_plan: viewport_plan_t,
+    ) -> update_context.viewport_t:
+        return update_context.viewport_t (
+            viewport_plan.center_yx,
+            viewport_plan.visible_bounds_yx,
+            viewport_plan.viewport_size_px,
+            viewport_plan.image_shape_yx,
+            viewport_plan.image_bounds_yx,
+            viewport_plan.camera_zoom,
+            viewport_plan.data_per_screen_px_yx,
         )
 
     def _current_camera_center_yx (self) -> tuple [float, float] | None:

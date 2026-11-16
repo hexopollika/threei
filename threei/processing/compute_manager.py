@@ -61,6 +61,7 @@ class compute_manager_t:
             ],
         ] = {}
         self._closed = False
+        self._ui_pending = 0
         with self._registry_lock:
             self._registry.add (self)
 
@@ -109,6 +110,16 @@ class compute_manager_t:
         if future is not None and not future.done ():
             future.cancel ()
 
+    def is_current(self, job_key: Hashable, generation: int) -> bool:
+        with self._lock:
+            return not self._closed and self._generation_by_key.get(job_key) == generation
+
+    @property
+    def has_unsettled_work(self) -> bool:
+        """Include completed workers whose results have not reached the UI yet."""
+        with self._lock:
+            return bool(self._future_by_key or self._pending_by_key or self._ui_pending)
+
     def snapshot (self) -> compute_manager_snapshot_t:
         with self._lock:
             active_keys = tuple (
@@ -138,8 +149,6 @@ class compute_manager_t:
 
     def shutdown (self, wait = False):
         with self._lock:
-            if self._closed:
-                return
             self._closed = True
             futures = list (self._future_by_key.values ())
             self._future_by_key.clear ()
@@ -162,10 +171,16 @@ class compute_manager_t:
         callback: Callable [[Any], None],
         payload: Any,
     ):
+        with self._lock:
+            self._ui_pending += 1
+
         def _invoke ():
-            if not self._is_latest (job_key, generation):
-                return
-            callback (payload)
+            try:
+                if not self._closed and self._is_latest (job_key, generation):
+                    callback (payload)
+            finally:
+                with self._lock:
+                    self._ui_pending -= 1
 
         self._dispatcher.run.emit (_invoke)
 

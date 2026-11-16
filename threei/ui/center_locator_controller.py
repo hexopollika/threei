@@ -1,5 +1,7 @@
 # Copyright (c) 2026 Sattarov T.N.
 # Licensed under the MIT License
+
+from threei.ui.common.operation_manager import job_t, submit
 from collections.abc import Generator
 import time
 from typing import Any, Protocol, cast
@@ -14,8 +16,7 @@ from threei.analysis.center import (
     solve_center,
 )
 from threei.ui.common.dock import (
-    rebalance_visible_docks_by_content,
-    refresh_viewer_tab_style,
+    add_tabbed_dock_widget,
     scrollable_dock_content,
 )
 from threei.ui.common.viewer_component_base import viewer_component_t
@@ -67,6 +68,7 @@ class center_locator_controller_t (viewer_component_t):
         center_marker_owner = None,
     ):
         self.viewer = viewer
+        self._disposed = False
         self.target_layer_key = ""
         self.search_size = self._normalize_search_size (self.SEARCH_SIZE_DEFAULT)
         self._show_center_by_layer_key: dict[str, bool] = {}
@@ -106,6 +108,9 @@ class center_locator_controller_t (viewer_component_t):
         self.manual_y_widget.changed.connect (self._on_manual_center_changed)
         self.manual_x_widget.changed.connect (self._on_manual_center_changed)
         self._selection_event = self._connect_selection_event ()
+        self._removed_event = self._nested_attr (viewer, ("layers", "events", "removed"))
+        if self._removed_event is not None:
+            self._removed_event.connect (self._on_layer_removed)
         self.viewer.mouse_drag_callbacks.append (self._global_mouse_handler)
         self.viewer.mouse_drag_callbacks.append (self._move_center_mouse_handler)
 
@@ -114,11 +119,13 @@ class center_locator_controller_t (viewer_component_t):
             object_name = "core_search_scroll",
             minimum_width_px = 240,
         )
-        self.viewer.window.add_dock_widget (self.panel, area = "left", name = "core search")
-        refresh_viewer_tab_style (self.viewer)
-        rebalance_visible_docks_by_content (
-            getattr (self.viewer.window, "_qt_window", None),
-            area = "left",
+        add_tabbed_dock_widget (
+            self.viewer,
+            self.panel,
+            area = "right",
+            name = "core search",
+            group = "analysis",
+            selected = True,
         )
         self._sync_panel_from_active_layer ()
 
@@ -147,6 +154,16 @@ class center_locator_controller_t (viewer_component_t):
             except Exception:
                 return None
         return None
+
+    def _on_layer_removed (self, event):
+        layer_key = str (id (event.value))
+        self._show_center_by_layer_key.pop (layer_key, None)
+        self._search_size_by_layer_key.pop (layer_key, None)
+        remove_source = getattr (self.center_marker_owner, "remove_source", None)
+        if callable (remove_source):
+            remove_source (source_layer_key = layer_key)
+        if self.target_layer_key == layer_key:
+            self.target_layer_key = ""
 
     def _on_active_layer_changed (self, event = None):
         del event
@@ -216,6 +233,45 @@ class center_locator_controller_t (viewer_component_t):
 
     def _show_center_for_layer (self, layer_key: str) -> bool:
         return bool (self._show_center_by_layer_key.get (str (layer_key), True))
+
+    def layer_bundle_snapshot_for_layer (self, layer) -> dict | None:
+        layer_adapter = self._resolve_center_adapter (layer)
+        if not layer_adapter.is_valid:
+            return None
+        record = layer_adapter.target_center_record ()
+        layer_key = str (layer_adapter.layer_key or "")
+        has_show_pref = layer_key in self._show_center_by_layer_key
+        has_search_pref = layer_key in self._search_size_by_layer_key
+        if record is None and not has_show_pref and not has_search_pref:
+            return None
+        return {
+            "schema_version": 1,
+            "show_center": bool (self._show_center_for_layer (layer_key)),
+            "search_size": int (self._search_size_for_layer (layer_key, record)),
+        }
+
+    def restore_layer_bundle_snapshot (self, layer, payload: dict) -> None:
+        if not isinstance (payload, dict):
+            return
+        layer_adapter = self._resolve_center_adapter (layer)
+        if not layer_adapter.is_valid:
+            return
+        layer_key = str (layer_adapter.layer_key or "")
+        if not layer_key:
+            return
+        if "show_center" in payload:
+            self._show_center_by_layer_key [layer_key] = bool (payload.get ("show_center"))
+        if "search_size" in payload:
+            self._search_size_by_layer_key [layer_key] = self._normalize_search_size (
+                payload.get ("search_size"),
+            )
+        if (
+            getattr (self.viewer.layers.selection, "active", None)
+            is layer_adapter.layer
+        ):
+            self.target_layer_key = layer_key
+            self._sync_panel_from_adapter (layer_adapter)
+        self._sync_center_marker (layer_adapter)
 
     def _sync_show_center_control (self, layer_adapter, record) -> None:
         enabled = bool (
@@ -334,7 +390,7 @@ class center_locator_controller_t (viewer_component_t):
         self._set_result_from_adapter (
             layer_adapter,
             record,
-            search_size_px = self.search_size,
+            self.search_size,
         )
         self._sync_center_marker (layer_adapter, record)
 
@@ -511,33 +567,28 @@ class center_locator_controller_t (viewer_component_t):
         if data_pos.size < 2:
             return
 
-        result = solve_center (
-            center_search_request_t (
-                np.asarray (image_layer.data),
-                (float (data_pos [-2]), float (data_pos [-1])),
-                int (self.search_size),
-            )
+        search_size = int(self.search_size)
+        image = np.asarray(image_layer.data)
+        previous = layer_adapter.target_center_yx()
+        request = center_search_request_t(
+            image, (float(data_pos[-2]), float(data_pos[-1])), search_size,
         )
-        if not bool (result.status.ok) or str (result.quality.label) == "fail":
-            return
+        task = lambda: solve_center(request)
+        apply = lambda result: self._apply_search_result(layer_adapter, image, previous, search_size, result)
+        submit(self.viewer, None, job_t(("core-search", id(image_layer)), "Core search", task, apply))
 
-        record = layer_center_record_from_result (
-            result,
-            int (self.search_size),
-            True,
-        )
-        self._apply_target_center_record (
-            layer_adapter,
-            record,
-            "search",
-        )
-        self._sync_show_center_control (layer_adapter, record)
-        self._set_result_from_adapter (
-            layer_adapter,
-            record,
-            search_size_px = self.search_size,
-        )
-        self._sync_center_marker (layer_adapter, record)
+    def _apply_search_result(self, layer_adapter, image, previous, search_size, result):
+        if self._disposed or layer_adapter.layer not in self.viewer.layers:
+            return
+        if layer_adapter.data_array() is not image or layer_adapter.target_center_yx() != previous:
+            return
+        if not bool(result.status.ok) or str(result.quality.label) == "fail":
+            return
+        record = layer_center_record_from_result(result, search_size, True)
+        self._apply_target_center_record(layer_adapter, record, "search")
+        self._sync_show_center_control(layer_adapter, record)
+        self._set_result_from_adapter(layer_adapter, record, search_size)
+        self._sync_center_marker(layer_adapter, record)
 
     def _move_center_mouse_handler (
         self,
@@ -627,7 +678,7 @@ class center_locator_controller_t (viewer_component_t):
         self._set_result_from_adapter (
             layer_adapter,
             record,
-            search_size_px = self.search_size,
+            self.search_size,
         )
         self._sync_center_marker (layer_adapter, record)
 
@@ -774,7 +825,7 @@ class center_locator_controller_t (viewer_component_t):
         self._set_result_from_record (
             resolved_record,
             layer_name,
-            search_size_px = search_size_px,
+            search_size_px,
         )
 
     def _set_result_from_record (
@@ -876,6 +927,14 @@ class center_locator_controller_t (viewer_component_t):
         return value
 
     def dispose (self):
+        if self._disposed:
+            return None
+        self._disposed = True
+        type (self).clear (self.viewer)
+        removed_event = getattr (self, "_removed_event", None)
+        if removed_event is not None:
+            removed_event.disconnect (self._on_layer_removed)
+            self._removed_event = None
         disconnect = getattr (self._selection_event, "disconnect", None)
         if callable (disconnect):
             try:

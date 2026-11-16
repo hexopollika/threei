@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+from threei.observation.geometry import geometry_t
+
 from astropy.coordinates import EarthLocation
 from astropy.io import fits
 from astropy.time import Time
@@ -19,6 +21,7 @@ class target_ephemeris_request_t:
     observer_horizons_location_id: str = ""
     fits_path: str = ""
     hdu_index: int = -1
+    include_geometry: bool = False
 
 
 @dataclass (slots = True, frozen = True)
@@ -37,6 +40,8 @@ class target_ephemeris_result_t:
     reason: str = ""
     failed_observer_attempts: tuple [str, ...] = ()
     timings_ms: tuple [tuple [str, float], ...] = ()
+    geometry: geometry_t | None = None
+    geometry_reason: str = ""
 
     @classmethod
     def unavailable (
@@ -88,6 +93,8 @@ class target_ephemeris_result_t:
         used_observer_location_id: str = "",
         failed_observer_attempts: tuple [str, ...] = (),
         timings_ms: tuple [tuple [str, float], ...] = (),
+        geometry: geometry_t | None = None,
+        geometry_reason: str = "",
     ) -> "target_ephemeris_result_t":
         requested_text = str (requested_target_name or "").strip ()
         resolved_text = str (resolved_target_name or "").strip ()
@@ -111,6 +118,8 @@ class target_ephemeris_result_t:
             reason = "",
             failed_observer_attempts = tuple (str (x) for x in failed_observer_attempts if str (x)),
             timings_ms = tuple (timings_ms),
+            geometry = geometry,
+            geometry_reason = geometry_reason,
         )
 
 

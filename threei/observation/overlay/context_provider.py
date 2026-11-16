@@ -18,8 +18,9 @@ from threei.observation.overlay.models import (
     observation_observer_resolution_t,
 )
 from threei.observation.overlay.context_layer_policy import observation_context_layer_policy_t
+from threei.observation.overlay.layer_adapter import object_layer_metadata_adapter_t
 from threei.observation.overlay.context_observer_policy import observation_context_observer_policy_t
-from threei.ui.layers import image_layer_adapter_t
+from threei.spatial_reference import SPATIAL_REFERENCE_METADATA_KEY
 
 
 @dataclass (slots = True, frozen = True)
@@ -38,22 +39,16 @@ class distance_au_request_t:
     key: str
     comment: str
 
-class observation_context_provider_t:
-    DERIVED_WCS_METADATA_KEYS: tuple [str, ...] = (
-        "pipeline_wcs",
-        "sr_hr_wcs",
-    )
-    GEMINI_SITE_LOCATIONS = {
-        "north": EarthLocation.from_geodetic (lon = -155.4691 * u.deg, lat = 19.8238 * u.deg, height = 4213.0 * u.m),
-        "south": EarthLocation.from_geodetic (lon = -70.7366 * u.deg, lat = -30.2407 * u.deg, height = 2722.0 * u.m),
-    }
-    HST_DEFAULT_HORIZONS_LOCATION_ID = "-48"
-    SPACE_LOCATION_HEADER_KEYS: tuple [str, ...] = (
-        "HORIZONS_LOC",
-        "HORIZONS_LOCATION",
-        "OBSLOC",
-        "MPC_CODE",
-    )
+
+@dataclass (slots = True, frozen = True)
+class header_context_t:
+    headers: tuple [fits.Header, ...]
+    obstime: Time
+    target_distance_au: Optional[float]
+    target_heliocentric_distance_au: Optional[float]
+
+
+class header_context_extractor_t:
     TARGET_DISTANCE_HEADER_KEYS: tuple [tuple [str, Optional[u.UnitBase]], ...] = (
         ("DELTA", u.au),
         ("GEODIST", u.au),
@@ -75,13 +70,210 @@ class observation_context_provider_t:
         ("HELIO_DIST_KM", u.km),
     )
 
+    def extract (self, headers: list [fits.Header]) -> Optional[header_context_t]:
+        obstime = self.obstime_from_headers (headers)
+        if obstime is None:
+            return None
+        target_distance_au, target_heliocentric_distance_au = self.target_distances_from_headers (headers)
+        resolved_headers = tuple (header for header in headers if isinstance (header, fits.Header))
+        return header_context_t (
+            resolved_headers,
+            obstime,
+            target_distance_au,
+            target_heliocentric_distance_au,
+        )
+
+    def obstime_from_headers (self, headers: list [fits.Header]) -> Optional[Time]:
+        for header in headers:
+            t = self.obstime_from_header (header)
+            if t is not None:
+                return t
+        return None
+
+    def obstime_from_header (self, header: fits.Header) -> Optional[Time]:
+        if not isinstance (header, fits.Header):
+            return None
+
+        if "MJD-OBS" in header:
+            parsed_time = self._time_from_mjd_value (header.get ("MJD-OBS"))
+            if parsed_time is not None:
+                return parsed_time
+
+        date_obs = header.get ("DATE-OBS")
+        time_obs = header.get ("TIME-OBS")
+        if date_obs is not None:
+            try:
+                text = str (date_obs).strip ()
+                if "T" not in text and time_obs is not None:
+                    text = f"{text}T{str (time_obs).strip ()}"
+                parsed_time = self._time_from_text (text, fmt = "isot")
+                if parsed_time is not None:
+                    return parsed_time
+            except Exception:
+                parsed_time = self._time_from_text (date_obs)
+                if parsed_time is not None:
+                    return parsed_time
+
+        for key in ("EXPSTART",):
+            if key in header:
+                parsed_time = self._time_from_mjd_value (header.get (key))
+                if parsed_time is not None:
+                    return parsed_time
+        return None
+
+    def target_distances_from_headers (
+        self,
+        headers: list [fits.Header],
+    ) -> tuple [Optional[float], Optional[float]]:
+        target_distance_au = self.distance_from_headers (
+            headers,
+            self.TARGET_DISTANCE_HEADER_KEYS,
+        )
+        heliocentric_distance_au = self.distance_from_headers (
+            headers,
+            self.HELIOCENTRIC_DISTANCE_HEADER_KEYS,
+        )
+        return target_distance_au, heliocentric_distance_au
+
+    def distance_from_headers (
+        self,
+        headers: list [fits.Header],
+        key_units: tuple [tuple [str, Optional[u.UnitBase]], ...],
+    ) -> Optional[float]:
+        for header in headers:
+            if not isinstance (header, fits.Header):
+                continue
+            for key, explicit_unit in key_units:
+                if key not in header:
+                    continue
+                distance_au_request = distance_au_request_t (
+                    header.get (key),
+                    explicit_unit,
+                    key,
+                    self._header_comment_text (header, key),
+                )
+                parsed = self.parse_distance_au (distance_au_request)
+                if parsed is not None:
+                    return parsed
+        return None
+
+    def parse_distance_au (self, request: distance_au_request_t) -> Optional[float]:
+        if request.value is None:
+            return None
+
+        text = str (request.value).strip ()
+        if text:
+            try:
+                quantity = u.Quantity (text)
+                if quantity.unit != u.dimensionless_unscaled:
+                    distance_au = self._parse_float (cast (Any, quantity.to_value (u.au)))
+                    if distance_au is not None and distance_au > 0.0:
+                        return distance_au
+            except Exception:
+                pass
+
+        hint_unit = self._distance_unit_from_hints (request.key, request.comment)
+        unit = request.explicit_unit
+        if hint_unit is not None:
+            unit = hint_unit
+        if unit is None:
+            unit = self._heuristic_distance_unit_from_value (request.value)
+
+        parsed = self._parse_float (request.value)
+        if parsed is None:
+            return None
+        try:
+            quantity = cast (Any, float (parsed) * unit)
+            distance_au = self._parse_float (cast (Any, quantity.to_value (u.au)))
+        except Exception:
+            return None
+        if distance_au is None or distance_au <= 0.0:
+            return None
+        return distance_au
+
+    def _time_from_mjd_value (self, value: object) -> Optional[Time]:
+        parsed_mjd = self._parse_float (value)
+        if parsed_mjd is None:
+            return None
+        try:
+            return cast (Time, Time (parsed_mjd, format = "mjd", scale = "utc"))
+        except Exception:
+            return None
+
+    def _time_from_text (self, value: object, *, fmt: str | None = None) -> Optional[Time]:
+        text = str (value).strip ()
+        if not text:
+            return None
+        try:
+            if fmt is None:
+                return cast (Time, Time (text, scale = "utc"))
+            return cast (Time, Time (text, format = fmt, scale = "utc"))
+        except Exception:
+            return None
+
+    def _parse_float (self, value) -> Optional[float]:
+        if value is None:
+            return None
+        try:
+            parsed = float (value)
+        except Exception:
+            return None
+        if not np.isfinite (parsed):
+            return None
+        return float (parsed)
+
+    def _distance_unit_from_hints (
+        self,
+        key: str,
+        comment: str,
+    ) -> Optional[u.UnitBase]:
+        hints = f"{str (key).lower ()} {str (comment).lower ()}"
+        if "km" in hints:
+            return u.km
+        if "au" in hints:
+            return u.au
+        return None
+
+    def _heuristic_distance_unit_from_value (self, value) -> u.UnitBase:
+        parsed = self._parse_float (value)
+        if parsed is not None and abs (float (parsed)) > 1000.0:
+            return u.km
+        return u.au
+
+    def _header_comment_text (self, header: fits.Header, key: str) -> str:
+        try:
+            return str (header.comments [key] or "")
+        except Exception:
+            return ""
+
+
+class observation_context_provider_t:
+    DERIVED_WCS_METADATA_KEYS: tuple [str, ...] = (
+        SPATIAL_REFERENCE_METADATA_KEY,
+        "pipeline_wcs",
+        "sr_hr_wcs",
+    )
+    GEMINI_SITE_LOCATIONS = {
+        "north": EarthLocation.from_geodetic (lon = -155.4691 * u.deg, lat = 19.8238 * u.deg, height = 4213.0 * u.m),
+        "south": EarthLocation.from_geodetic (lon = -70.7366 * u.deg, lat = -30.2407 * u.deg, height = 2722.0 * u.m),
+    }
+    HST_DEFAULT_HORIZONS_LOCATION_ID = "-48"
+    SPACE_LOCATION_HEADER_KEYS: tuple [str, ...] = (
+        "HORIZONS_LOC",
+        "HORIZONS_LOCATION",
+        "OBSLOC",
+        "MPC_CODE",
+    )
+
     def __init__ (self):
         self._fits_service = None
         self._fits_service_loaded = False
         self._layer_context_cache = context_cache.store_t ()
+        self._header_extractor = header_context_extractor_t ()
+        self._layer_adapter_factory = object_layer_metadata_adapter_t
         self._layer_policy = observation_context_layer_policy_t (
             derived_wcs_metadata_keys = self.DERIVED_WCS_METADATA_KEYS,
-            image_layer_adapter_factory = image_layer_adapter_t,
+            layer_adapter_factory = self._layer_adapter_factory,
         )
         self._observer_policy = observation_context_observer_policy_t ()
 
@@ -185,7 +377,7 @@ class observation_context_provider_t:
 
         context_path = str (getattr (context, "path", "") or "")
         if not context_path:
-            layer_adapter = image_layer_adapter_t (layer)
+            layer_adapter = self._layer_adapter_factory (layer)
             if layer_adapter.is_valid:
                 context_path = str (layer_adapter.metadata_get ("fits_path", "") or "")
         ingredients = self._context_ingredients_from_headers (
@@ -201,7 +393,7 @@ class observation_context_provider_t:
         )
 
     def _resolve_via_fits_path (self, layer) -> Optional[context_model.root_t]:
-        layer_adapter = image_layer_adapter_t (layer)
+        layer_adapter = self._layer_adapter_factory (layer)
         if not layer_adapter.is_valid:
             return None
         metadata = layer_adapter.ensure_metadata ()
@@ -284,7 +476,7 @@ class observation_context_provider_t:
 
     def _resolve_headers_via_fits_path (self, layer) -> list [fits.Header]:
         try:
-            layer_adapter = image_layer_adapter_t (layer)
+            layer_adapter = self._layer_adapter_factory (layer)
         except Exception:
             return []
         if not layer_adapter.is_valid:
@@ -330,21 +522,19 @@ class observation_context_provider_t:
         headers: list [fits.Header],
         fits_path: str,
     ) -> Optional[_overlay_context_ingredients_t]:
-        obstime = self._obstime_from_headers (headers)
-        if obstime is None:
+        header_context = self._header_extractor.extract (headers)
+        if header_context is None:
             return None
         observer = self._observer_with_fallback (
             headers,
             fits_path,
         )
-        target_distance_au, target_heliocentric_distance_au = self._target_distances_from_headers (headers)
-        resolved_headers = tuple (header for header in headers if isinstance (header, fits.Header))
         return _overlay_context_ingredients_t (
-            resolved_headers,
-            obstime,
+            header_context.headers,
+            header_context.obstime,
             observer,
-            target_distance_au,
-            target_heliocentric_distance_au,
+            header_context.target_distance_au,
+            header_context.target_heliocentric_distance_au,
         )
 
     def _context_from_ingredients (
@@ -373,26 +563,6 @@ class observation_context_provider_t:
             return header
         return None
 
-    def _time_from_mjd_value (self, value: object) -> Optional[Time]:
-        parsed_mjd = self._parse_float (value)
-        if parsed_mjd is None:
-            return None
-        try:
-            return cast (Time, Time (parsed_mjd, format = "mjd", scale = "utc"))
-        except Exception:
-            return None
-
-    def _time_from_text (self, value: object, *, fmt: str | None = None) -> Optional[Time]:
-        text = str (value).strip ()
-        if not text:
-            return None
-        try:
-            if fmt is None:
-                return cast (Time, Time (text, scale = "utc"))
-            return cast (Time, Time (text, format = fmt, scale = "utc"))
-        except Exception:
-            return None
-
     def _append_header (self, headers: list [fits.Header], header) -> None:
         if not isinstance (header, fits.Header):
             return
@@ -418,44 +588,6 @@ class observation_context_provider_t:
         except Exception:
             self._fits_service = None
         return self._fits_service
-
-    def _obstime_from_headers (self, headers: list [fits.Header]) -> Optional[Time]:
-        for header in headers:
-            t = self._obstime_from_header (header)
-            if t is not None:
-                return t
-        return None
-
-    def _obstime_from_header (self, header: fits.Header) -> Optional[Time]:
-        if not isinstance (header, fits.Header):
-            return None
-
-        if "MJD-OBS" in header:
-            parsed_time = self._time_from_mjd_value (header.get ("MJD-OBS"))
-            if parsed_time is not None:
-                return parsed_time
-
-        date_obs = header.get ("DATE-OBS")
-        time_obs = header.get ("TIME-OBS")
-        if date_obs is not None:
-            try:
-                text = str (date_obs).strip ()
-                if "T" not in text and time_obs is not None:
-                    text = f"{text}T{str (time_obs).strip ()}"
-                parsed_time = self._time_from_text (text, fmt = "isot")
-                if parsed_time is not None:
-                    return parsed_time
-            except Exception:
-                parsed_time = self._time_from_text (date_obs)
-                if parsed_time is not None:
-                    return parsed_time
-
-        for key in ("EXPSTART",):
-            if key in header:
-                parsed_time = self._time_from_mjd_value (header.get (key))
-                if parsed_time is not None:
-                    return parsed_time
-        return None
 
     def _observer_from_headers (
         self,
@@ -499,110 +631,6 @@ class observation_context_provider_t:
 
     def _gemini_site_from_path (self, fits_path: str) -> Optional[EarthLocation]:
         return self._observer_policy.gemini_site_from_path (fits_path)
-
-    def _parse_float (self, value) -> Optional[float]:
-        if value is None:
-            return None
-        try:
-            parsed = float (value)
-        except Exception:
-            return None
-        if not np.isfinite (parsed):
-            return None
-        return float (parsed)
-
-    def _target_distances_from_headers (self, headers: list [fits.Header]) -> tuple [Optional[float], Optional[float]]:
-        target_distance_au = self._distance_from_headers (
-            headers,
-            self.TARGET_DISTANCE_HEADER_KEYS,
-        )
-        heliocentric_distance_au = self._distance_from_headers (
-            headers,
-            self.HELIOCENTRIC_DISTANCE_HEADER_KEYS,
-        )
-        return target_distance_au, heliocentric_distance_au
-
-    def _distance_from_headers (
-        self,
-        headers: list [fits.Header],
-        key_units: tuple [tuple [str, Optional[u.UnitBase]], ...],
-    ) -> Optional[float]:
-        for header in headers:
-            if not isinstance (header, fits.Header):
-                continue
-            for key, explicit_unit in key_units:
-                if key not in header:
-                    continue
-                value = header.get (key)
-                comment = self._header_comment_text (header, key)
-                distance_au_request = distance_au_request_t(
-                    value,
-                    explicit_unit,
-                    key,
-                    comment,
-                )
-                parsed = self._parse_distance_au(distance_au_request)
-                if parsed is not None:
-                    return parsed
-        return None
-
-    def _parse_distance_au(self, request: distance_au_request_t) -> Optional[float]:
-        if request.value is None:
-            return None
-
-        text = str (request.value).strip ()
-        if text:
-            try:
-                quantity = u.Quantity (text)
-                if quantity.unit != u.dimensionless_unscaled:
-                    distance_au = self._parse_float (cast (Any, quantity.to_value (u.au)))
-                    if distance_au is not None and distance_au > 0.0:
-                        return distance_au
-            except Exception:
-                pass
-
-        hint_unit = self._distance_unit_from_hints (request.key, request.comment)
-        unit = request.explicit_unit
-        if hint_unit is not None:
-            unit = hint_unit
-        if unit is None:
-            unit = self._heuristic_distance_unit_from_value (request.value)
-
-        parsed = self._parse_float (request.value)
-        if parsed is None:
-            return None
-        try:
-            quantity = cast (Any, float (parsed) * unit)
-            distance_au = self._parse_float (cast (Any, quantity.to_value (u.au)))
-        except Exception:
-            return None
-        if distance_au is None or distance_au <= 0.0:
-            return None
-        return distance_au
-
-    def _distance_unit_from_hints (
-        self,
-        key: str,
-        comment: str,
-    ) -> Optional[u.UnitBase]:
-        hints = f"{str (key).lower ()} {str (comment).lower ()}"
-        if "km" in hints:
-            return u.km
-        if "au" in hints:
-            return u.au
-        return None
-
-    def _heuristic_distance_unit_from_value (self, value) -> u.UnitBase:
-        parsed = self._parse_float (value)
-        if parsed is not None and abs (float (parsed)) > 1000.0:
-            return u.km
-        return u.au
-
-    def _header_comment_text (self, header: fits.Header, key: str) -> str:
-        try:
-            return str (header.comments [key] or "")
-        except Exception:
-            return ""
 
 
 

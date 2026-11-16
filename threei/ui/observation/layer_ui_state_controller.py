@@ -31,6 +31,7 @@ class observation_layer_ui_state_controller_t:
         status_messages,
         normalize_measurement_area_size: Callable[[object], int] | None = None,
         state_mapper: panel_state_mapping.mapper_t | None = None,
+        prepare_active_layer_ui_restore: Callable[[image_layer_adapter_t], None] | None = None,
     ):
         self._viewer = viewer
         self._widgets = widgets
@@ -50,6 +51,7 @@ class observation_layer_ui_state_controller_t:
             )
         )
         self._status_messages = status_messages
+        self._prepare_active_layer_ui_restore = prepare_active_layer_ui_restore
         self._active_layer_ui_key = ""
         self._restoring_layer_ui_state = False
 
@@ -64,6 +66,22 @@ class observation_layer_ui_state_controller_t:
         if not key:
             return False
         return self._layer_ui_state_store.get(key) is not None
+
+    def layer_ui_state(self, layer_key: str) -> panel_state.layer_snapshot_t | None:
+        key = str(layer_key or "")
+        if not key:
+            return None
+        return self._layer_ui_state_store.get(key)
+
+    def set_layer_ui_state(
+        self,
+        layer_key: str,
+        state: panel_state.layer_snapshot_t,
+    ) -> None:
+        key = str(layer_key or "")
+        if not key:
+            return
+        self._layer_ui_state_store.set(layer_key=key, state=state)
 
     def remember_active_layer_ui_state(
         self,
@@ -136,6 +154,15 @@ class observation_layer_ui_state_controller_t:
                 fallback_ui_state.measurement_area_width_px,
                 fallback_ui_state.measurement_area_height_px,
                 False,
+                fallback_ui_state.palette,
+                fallback_ui_state.geometry_block,
+                fallback_ui_state.geometry_text_scale_pct,
+                fallback_ui_state.geometry_weight_pct,
+                fallback_ui_state.geometry_info_block,
+                fallback_ui_state.ecliptic_block,
+                fallback_ui_state.ecliptic_text_scale_pct,
+                fallback_ui_state.ecliptic_weight_pct,
+                fallback_ui_state.measurement_area_background,
             )
         self._restoring_layer_ui_state = True
         restored_ui_state = fallback_ui_state
@@ -180,6 +207,8 @@ class observation_layer_ui_state_controller_t:
 
         self._active_layer_ui_key = str(layer_adapter.layer_key or "")
         self._target_id_controller.handle_active_layer_changed(layer_adapter.layer)
+        if self._prepare_active_layer_ui_restore is not None:
+            self._prepare_active_layer_ui_restore(layer_adapter)
         restored_ui_state = self.apply_active_layer_ui_state(fallback_ui_state=ui_state)
         if "fits_path" in layer_adapter.ensure_metadata():
             layer_name = str(getattr(layer_adapter.layer, "name", "") or "")

@@ -2,6 +2,8 @@
 # Licensed under the MIT License
 from __future__ import annotations
 
+from threei.operation import operation_cancelled_t
+
 import numpy as np
 
 from threei.ui.layers import image_layer_adapter_t
@@ -47,7 +49,34 @@ class super_resolution_result_controller_t:
 
         sr_result = task_result ["sr_result"]
         request = task_result ["request"]
+        if sr_result.band_results:
+            for band_result in sr_result.band_results:
+                indexes = [i for i, spec in enumerate(task_result['used_specs'])
+                           if spec['scientific_metadata']['band_id'] == band_result.band_id]
+                band_request = dict(request)
+                band_request['multiband_output_base'] = request.get('output_name', 'Target Multi-band')
+                band_request['output_name'] = f"{request.get('output_name', 'Target Multi-band')} [{band_result.band_id}] {band_result.band_variant}"
+                band_request['psf_inputs'] = [request['psf_inputs'][i] for i in indexes]
+                self.on_result({**task_result, 'sr_result': band_result, 'request': band_request,
+                                'used_specs': [task_result['used_specs'][i] for i in indexes],
+                                'warnings': [], 'multiband_child': True,
+                                'multiband_used_specs': task_result['used_specs']}, sr_node)
+            summary = sr_result.multiband_report
+            assert summary is not None
+            report = summary['joint_report']
+            masked = sum(spec.get('image_masked_pixels', 0) for spec in task_result['used_specs'])
+            self._status_label.setText(f"Image masks: {masked} pixels excluded. Multi-band done: {len(sr_result.band_results)//2} filters; k={summary['components']}, coupling={summary['link']:g}. "
+                f"Joint normal residual {report['normal_relative_residual']:.3g}; "
+                + ('converged. ' if report['converged'] else 'iteration limit reached. ')
+                + 'Independent and joint images retained; compare residuals within each filter.')
+            if task_result['warnings']:
+                self._show_warning('Multi-band completed with warnings:\n' + '\n'.join(task_result['warnings']))
+            else:
+                self._show_info('Multi-band completed')
+            return
         warnings = task_result ["warnings"]
+        masked = sum(spec.get("image_masked_pixels", 0) for spec in task_result["used_specs"])
+        mask_summary = f" Image masks: {masked} source pixels excluded." if request.get("use_image_masks", False) else ""
         backend_resolution = getattr (sr_result, "backend_resolution", None)
         hr_image_center_yx = self._image_center_getter (sr_result.hr_image)
         hr_target_yx = getattr (sr_result, "hr_target_yx", None)
@@ -55,6 +84,7 @@ class super_resolution_result_controller_t:
             self._fail_result ("Target MFSR result is missing sr_hr_target_yx.")
             return
 
+        assert hr_target_yx is not None
         layer_scale = None
         layer_translate = None
         reference_layer = self._reference_layer_finder (self._viewer, request)
@@ -87,7 +117,7 @@ class super_resolution_result_controller_t:
                 reference_world_center [1] - layer_scale [1] * hr_target_x,
             )
 
-        base_name = f"Target MFSR x{int (request['params'].scale)}"
+        base_name = request.get("output_name") or f"Target MFSR x{int (request['params'].scale)}"
         colormap_name = request.get ("reference_colormap") or "gray"
         limits = self._display_limits_getter (sr_result.hr_image)
 
@@ -99,6 +129,7 @@ class super_resolution_result_controller_t:
             contrast_limits = limits,
             scale = layer_scale,
             translate = layer_translate,
+            replace = bool(request.get('replace_outputs', False)),
         )
         self._set_sr_layer_metadata (
             out_layer,
@@ -121,6 +152,7 @@ class super_resolution_result_controller_t:
                 contrast_limits = w_limits,
                 scale = layer_scale,
                 translate = layer_translate,
+                replace = bool(request.get('replace_outputs', False)),
             )
             self._set_sr_layer_metadata (
                 weight_layer,
@@ -140,8 +172,18 @@ class super_resolution_result_controller_t:
         self._status_label.setText (
             f"Target MFSR done: {len (task_result['used_specs'])} frames, "
             f"{sr_result.hr_image.shape [1]}x{sr_result.hr_image.shape [0]}, "
-            f"{getattr (backend_resolution, 'used', request.get ('sr_backend', 'drizzle_reference'))}."
+            f"{sr_result.psf_report['algorithm'] if sr_result.psf_report is not None else getattr (backend_resolution, 'used', request.get ('sr_backend', 'drizzle_reference'))}."
+            + mask_summary
         )
+        if sr_result.psf_report is not None:
+            report = sr_result.psf_report
+            self._status_label.setText(self._status_label.text() +
+                f" PSF: {report['iterations']} iterations; " +
+                ('converged' if report['converged'] else 'iteration limit reached') +
+                f"; normal residual {report['normal_relative_residual']:.3g} "
+                f"(tolerance {report['tolerance']:.1g}); weighted residual {report['weighted_residual']:.6g}.")
+        if task_result.get('multiband_child'):
+            return
         if warnings:
             self._show_warning ("Target MFSR completed with warnings:\n" + "\n".join (warnings [:10]))
         else:
@@ -152,6 +194,9 @@ class super_resolution_result_controller_t:
             return
         self._run_button.setEnabled (True)
         if not self._is_active_sr_node (sr_node):
+            return
+        if isinstance(exc, operation_cancelled_t):
+            self._status_label.setText("Target MFSR cancelled")
             return
         self._status_label.setText (f"Target MFSR failed: {exc}")
         self._show_error (f"Target MFSR failed: {exc}")

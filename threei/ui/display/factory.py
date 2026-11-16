@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from threei.ui.display.nonlinear_panel import nonlinear_display_panel_t
-from threei.ui.derived_image.factory import derived_image_panel_factory_base_t
+from threei.ui.derived_image.factory import (
+    derived_image_panel_factory_base_t,
+    derived_image_panel_request_t,
+)
 
 
 class display_panel_factory_base_t (derived_image_panel_factory_base_t):
@@ -35,12 +38,14 @@ class display_panel_factory_base_t (derived_image_panel_factory_base_t):
         preview_size_getter = None,
     ):
         return self._create_panel (
-            tool_type,
-            base_layer,
-            on_output_layer,
-            job_key = str (job_key),
-            base_layer_getter = base_layer_getter,
-            preview_size_getter = preview_size_getter,
+            derived_image_panel_request_t (
+                tool_type,
+                base_layer,
+                on_output_layer,
+                str (job_key),
+                base_layer_getter = base_layer_getter,
+                preview_size_getter = preview_size_getter,
+            ),
         )
 
 

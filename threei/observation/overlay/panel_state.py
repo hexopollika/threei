@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
+from threei.observation.overlay.scene.palette import palette_t
+
 
 @dataclass(slots=True, frozen=True)
 class block_t:
@@ -13,6 +15,7 @@ class block_t:
     scale_pct: int = 100
     offset_x_px: int = 0
     offset_y_px: int = 0
+    background: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -36,24 +39,15 @@ class root_t:
     measurement_area_width_px: int | None = None
     measurement_area_height_px: int | None = None
     overlay_enabled: bool = False
-
-    def to_render_settings(self):
-        import threei.observation.overlay.render_contracts as render_contracts
-
-        resolved_measurement_area_visible = bool(self.measurement_area_visible)
-        resolved_measurement_area_weight_pct = int(self.measurement_area_weight_pct)
-        return render_contracts.settings_t(
-            resolved_measurement_area_visible,
-            resolved_measurement_area_weight_pct,
-            self.measurement_text_block,
-            self.compass_block,
-            self.info_block,
-            self.author_block,
-            show_display_line=bool(self.show_display_line),
-            text_scale_pct=int(self.text_scale_pct),
-            compass_scale_pct=int(self.compass_scale_pct),
-            compass_weight_pct=int(self.compass_weight_pct),
-        )
+    palette: palette_t = field(default_factory=palette_t)
+    geometry_block: block_t = field(default_factory=lambda: block_t(visible=False, anchor="bottom_right", background=True))
+    geometry_text_scale_pct: int = 100
+    geometry_weight_pct: int = 100
+    geometry_info_block: block_t = field(default_factory=lambda: block_t(visible=False, anchor="bottom_right"))
+    ecliptic_block: block_t = field(default_factory=lambda: block_t(visible=False, anchor="top_right", background=True))
+    ecliptic_text_scale_pct: int = 100
+    ecliptic_weight_pct: int = 100
+    measurement_area_background: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -78,6 +72,15 @@ class layer_snapshot_t:
     measurement_area_width_px: int | None = None
     measurement_area_height_px: int | None = None
     overlay_enabled: bool = False
+    palette: palette_t = field(default_factory=palette_t)
+    geometry_block: block_t = field(default_factory=lambda: block_t(visible=False, anchor="bottom_right", background=True))
+    geometry_text_scale_pct: int = 100
+    geometry_weight_pct: int = 100
+    geometry_info_block: block_t = field(default_factory=lambda: block_t(visible=False, anchor="bottom_right"))
+    ecliptic_block: block_t = field(default_factory=lambda: block_t(visible=False, anchor="top_right", background=True))
+    ecliptic_text_scale_pct: int = 100
+    ecliptic_weight_pct: int = 100
+    measurement_area_background: bool = False
 
     def to_ui_state(self) -> root_t:
         resolved_square_side_px = int(self.square_side_px)
@@ -106,6 +109,15 @@ class layer_snapshot_t:
             self.measurement_area_width_px,
             self.measurement_area_height_px,
             bool(self.overlay_enabled),
+            self.palette,
+            self.geometry_block,
+            self.geometry_text_scale_pct,
+            self.geometry_weight_pct,
+            self.geometry_info_block,
+            self.ecliptic_block,
+            self.ecliptic_text_scale_pct,
+            self.ecliptic_weight_pct,
+            self.measurement_area_background,
         )
 
 

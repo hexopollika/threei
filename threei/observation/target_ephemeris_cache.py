@@ -66,7 +66,16 @@ class cached_ephemeris_provider_t (target_ephemeris_provider_t):
             cached.reason,
             cached.failed_observer_attempts,
             cached.timings_ms,
+            cached.geometry,
+            cached.geometry_reason,
         )
+
+    def restore_saved(self, request: target_ephemeris_request_t, result: target_ephemeris_result_t) -> None:
+        key = self._key_builder.build(request)
+        with self._lock:
+            if key not in self._cache:
+                self._cache[key] = result
+                self._trim_cache()
 
     def _trim_cache (self) -> None:
         while len (self._cache) > self._max_entries:

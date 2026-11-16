@@ -2,17 +2,28 @@
 # Licensed under the MIT License
 from __future__ import annotations
 
+from threei.operation import checkpoint
+
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Sequence, TYPE_CHECKING
 
 import numpy as np
 from astropy.wcs import WCS
+from threei.processing.frame_data import frame_metadata_t, sampled_psf_t
+from threei.processing.sr_modes import validate_bands
+from threei.source_geometry import geometry_t
 
 from threei.processing.target_superres_backends import (
     resolve_sr_drizzle_backend,
     sr_drizzle_backend_resolution_t,
 )
 from threei.processing.target_superres_numba import splat_square_drop_numba
+
+
+if TYPE_CHECKING:
+    from threei.processing.sr_psf_runtime import store_t as psf_store_t
+    from threei.processing.sr_psf_solver import report_t
+    from threei.processing.sr_psf_diagnostics import frame_t as psf_frame_t
 
 
 SR_OUTPUT_MODE_TARGET_ROI = "target_roi"
@@ -31,6 +42,9 @@ class SRFrame:
     y_center: float
     wcs: WCS
     weight: np.ndarray | None = None
+    metadata: frame_metadata_t | None = None
+    psf: sampled_psf_t | None = None
+    source_geometry: geometry_t | None = None
 
 
 @dataclass (slots = True, frozen = True)
@@ -44,6 +58,18 @@ class SRParams:
     ibp_step: float = 1.0
     output_mode: str = SR_OUTPUT_MODE_TARGET_ROI
     output_dtype: str = SR_OUTPUT_DTYPE_REFERENCE
+    mode: str = "classic"
+    unknown_band: str = ""
+    psf_iterations: int = 60
+    psf_regularization: float = 0.01
+    psf_solver: str = 'cg'
+    psf_spatial: bool = False
+    psf_background_regularization: float = .03
+    psf_protected_radius: float = 64.
+    psf_transition_width: float = 32.
+    multiband_components: int = 1
+    multiband_link: float = 0.01
+    multiband_stationary: bool = False
 
 
 @dataclass (slots = True, frozen = True)
@@ -59,6 +85,12 @@ class SRResult:
     zero_weight_pixels: int = 0
     zero_weight_fraction: float = 0.0
     reference_wcs_info: dict [str, object] | None = None
+    psf_report: report_t | None = None
+    psf_diagnostics: tuple[psf_frame_t, ...] = ()
+    band_results: tuple[SRResult, ...] = ()
+    band_id: str | None = None
+    band_variant: str | None = None
+    multiband_report: dict[str, Any] | None = None
 
 
 @dataclass (slots = True, frozen = True)
@@ -152,6 +184,7 @@ class sr_execution_cache_t:
 
     def iter_frames (self):
         for i in range (len (self.frames)):
+            checkpoint()
             yield self.frame_data (i)
 
     def dispose (self):
@@ -209,6 +242,7 @@ def run_target_superres (
     reference_index: int = 0,
     drizzle_backend: object = "drizzle_reference",
     reference_output_dtype: Any | None = None,
+    psf_cache: psf_store_t | None = None,
 ) -> SRResult:
     """
     Build HR image aligned on a moving target using drizzle-like target-aligned reconstruction.
@@ -218,6 +252,9 @@ def run_target_superres (
 
     if params is None:
         params = SRParams ()
+    if params.psf_spatial and params.mode not in ('single_band_psf', 'multi_band'):
+        raise ValueError('Spatial regularization requires a PSF reconstruction mode')
+    validate_bands(params.mode, [frame.metadata for frame in frames], params.unknown_band)
     _validate_inputs(frames, params, reference_index)
     backend_resolution = resolve_sr_drizzle_backend (drizzle_backend)
 
@@ -228,6 +265,10 @@ def run_target_superres (
     hr_shape = output_footprint.hr_shape
     hr_target_y, hr_target_x = output_footprint.hr_target_yx
     ref_wcs = reference.wcs.celestial
+    if params.mode in ('single_band_psf', 'multi_band'):
+        from threei.processing.sr_psf_geometry import target_wcs
+        ref_wcs = target_wcs(reference)
+        reference_wcs_info = describe_sr_wcs_path(ref_wcs)
     hr_wcs = make_hr_wcs (
         ref_wcs,
         reference.x_center,
@@ -238,6 +279,8 @@ def run_target_superres (
         target_hr_y = hr_target_y,
     )
 
+    if params.mode in ('single_band_psf', 'multi_band') and int(np.prod(hr_shape)) > 16_000_000:
+        raise ValueError('PSF output grid exceeds the memory budget; reduce ROI or scale')
     sum_value = np.zeros (hr_shape, dtype = np.float64)
     sum_weight = np.zeros (hr_shape, dtype = np.float64)
 
@@ -251,32 +294,46 @@ def run_target_superres (
         drizzle_backend = backend_resolution.used,
     )
     try:
-        _accumulate_frames (
-            execution_cache,
-            sum_value,
-            sum_weight,
-        )
-
-        hr_image = np.divide (
-            sum_value,
-            sum_weight,
-            out = np.zeros_like (sum_value),
-            where = sum_weight > 0,
-        )
-        coverage = sr_coverage_stats (hr_image, sum_weight)
-        hr_image = _fill_uncovered_pixels(hr_image, sum_weight)
-
-        if params.ibp_iters > 0:
-            hr_image = run_ibp (
-                hr_image,
-                frames,
-                ref_wcs,
-                hr_target_x,
-                hr_target_y,
-                params,
+        psf_report = None
+        psf_diagnostics = ()
+        if params.mode == "multi_band":
+            from threei.processing.sr_multiband import reconstruct
+            output_dtype_template = reference.sci_image.dtype if reference_output_dtype is None else reference_output_dtype
+            diagnostic_dtype = resolve_sr_output_dtype(output_dtype_template, params.output_dtype)
+            return reconstruct(execution_cache, params, diagnostic_dtype, hr_wcs, reference_wcs_info, psf_cache)
+        if params.mode == "single_band_psf":
+            from threei.processing.sr_psf import reconstruct
+            output_dtype_template = reference.sci_image.dtype if reference_output_dtype is None else reference_output_dtype
+            diagnostic_dtype = resolve_sr_output_dtype(output_dtype_template, params.output_dtype)
+            hr_image, sum_weight, psf_report, psf_diagnostics = reconstruct(execution_cache, params, diagnostic_dtype, psf_cache)
+            coverage = sr_coverage_stats(hr_image, sum_weight)
+        else:
+            _accumulate_frames (
                 execution_cache,
-                output_footprint,
+                sum_value,
+                sum_weight,
             )
+
+            hr_image = np.divide (
+                sum_value,
+                sum_weight,
+                out = np.zeros_like (sum_value),
+                where = sum_weight > 0,
+            )
+            coverage = sr_coverage_stats (hr_image, sum_weight)
+            hr_image = _fill_uncovered_pixels(hr_image, sum_weight)
+
+            if params.ibp_iters > 0:
+                hr_image = run_ibp (
+                    hr_image,
+                    frames,
+                    ref_wcs,
+                    hr_target_x,
+                    hr_target_y,
+                    params,
+                    execution_cache,
+                    output_footprint,
+                )
 
         output_dtype_template = reference.sci_image.dtype
         if reference_output_dtype is not None:
@@ -291,13 +348,15 @@ def run_target_superres (
             hr_weight = hr_weight,
             hr_wcs = hr_wcs,
             hr_target_yx = (float (hr_target_y), float (hr_target_x)),
-            backend_resolution = backend_resolution,
+            backend_resolution = None if psf_report is not None else backend_resolution,
             output_mode = output_footprint.mode,
             uncovered_pixels = coverage.uncovered_pixels,
             uncovered_fraction = coverage.uncovered_fraction,
             zero_weight_pixels = coverage.zero_weight_pixels,
             zero_weight_fraction = coverage.zero_weight_fraction,
             reference_wcs_info = reference_wcs_info,
+            psf_report = psf_report,
+            psf_diagnostics = psf_diagnostics,
         )
     finally:
         execution_cache.dispose ()
@@ -487,6 +546,7 @@ def _fill_uncovered_pixels (
 
     max_iters = max (8, min (256, filled.shape [0] + filled.shape [1]))
     for _ in range (max_iters):
+        checkpoint()
         yy, xx = np.where (missing)
         if yy.size == 0:
             break
@@ -587,11 +647,13 @@ def run_ibp (
         corr_value = np.zeros_like (refined)
         corr_weight = np.zeros_like (refined)
 
-        for _ in range (int (params.ibp_iters)):
+        for iteration in range (int (params.ibp_iters)):
+            checkpoint("IBP refinement…", iteration, int(params.ibp_iters), "iterations")
             corr_value.fill (0.0)
             corr_weight.fill (0.0)
 
             for cached in cache.iter_frames ():
+                checkpoint()
                 if cached.observed.size == 0:
                     continue
 
@@ -622,6 +684,7 @@ def run_ibp (
             )
             refined += float (params.ibp_step) * correction
 
+        checkpoint("IBP refinement complete", int(params.ibp_iters), int(params.ibp_iters), "iterations")
         return refined
     finally:
         if cache_owned:
@@ -658,7 +721,8 @@ def _accumulate_frames (
     out_value: np.ndarray,
     out_weight: np.ndarray,
 ):
-    for cached in execution_cache.iter_frames ():
+    for index, cached in enumerate(execution_cache.iter_frames()):
+        checkpoint("Drizzle accumulation…", index, len(execution_cache.frames), "frames")
         if cached.observed.size == 0:
             continue
 
@@ -832,7 +896,9 @@ def _splat_square_drop_reference (
     half = 0.5 * drop_size
     norm = 1.0 / (drop_size * drop_size)
 
-    for cx, cy, val, wgt in zip (x, y, value, weight, strict = False):
+    for index, (cx, cy, val, wgt) in enumerate(zip(x, y, value, weight, strict=False)):
+        if index % 1024 == 0:
+            checkpoint()
         if not np.isfinite (cx) or not np.isfinite (cy) or not np.isfinite (val):
             continue
         if (not np.isfinite (wgt)) or (wgt <= 0):

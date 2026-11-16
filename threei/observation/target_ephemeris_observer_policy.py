@@ -53,6 +53,7 @@ class _ephemeris_cache_key_t:
     obstime_jd: float
     observer_mode: str
     observer_fingerprint: str
+    include_geometry: bool = False
 
 
 @dataclass (slots = True, frozen = True)
@@ -144,6 +145,7 @@ class _ephemeris_cache_key_builder_t:
             obstime_jd,
             observer_context.observer_mode,
             resolved_observer_fingerprint,
+            bool(getattr(request, "include_geometry", False)),
         )
 
 

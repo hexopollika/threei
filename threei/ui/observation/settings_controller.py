@@ -9,6 +9,7 @@ except Exception:
     QTimer = None
 
 import threei.observation.overlay.panel_state as panel_state
+import threei.observation.overlay.scene.palette as scene_palette
 import threei.ui.observation.panel_state_mapping as panel_state_mapping
 from threei.ui.observation.panel_widgets import (
     observation_block_widgets_t,
@@ -40,6 +41,7 @@ class observation_settings_controller_t:
         rebuild_measurement_overlays_for_layer: Callable[..., None] | None = None,
         rebuild_author_overlays_for_layer: Callable[..., None] | None = None,
         rebuild_compass_info_overlays_for_layer: Callable[..., None] | None = None,
+        rebuild_geometry_overlays_for_layer: Callable[..., None] | None = None,
         state_mapper: panel_state_mapping.mapper_t | None = None,
     ):
         self._widgets = widgets
@@ -68,13 +70,14 @@ class observation_settings_controller_t:
             if callable(rebuild_author_overlays_for_layer)
             else rebuild_overlay_for_layer
         )
+        self._rebuild_geometry_overlays_for_layer = rebuild_geometry_overlays_for_layer
         self._rebuild_compass_info_overlays_for_layer = (
             rebuild_compass_info_overlays_for_layer
             if callable(rebuild_compass_info_overlays_for_layer)
             else rebuild_overlay_for_layer
         )
         self._pending_rebuild_layer_adapter = None
-        self._pending_rebuild_mode = "full"
+        self._pending_rebuild_modes: set[str] = set()
         self._rebuild_timer = self._create_rebuild_timer()
 
     def on_square_side_changed(self) -> None:
@@ -92,28 +95,29 @@ class observation_settings_controller_t:
         self.on_measurement_area_size_changed()
 
     def on_measurement_area_size_changed(self) -> None:
-        width = self._state_mapper.normalize_measurement_area_size(self._widgets.measurement_area_width_widget.value)
-        height = self._state_mapper.normalize_measurement_area_size(self._widgets.measurement_area_height_widget.value)
-        if self._widgets.measurement_area_width_widget.value != width:
-            self._widgets.measurement_area_width_widget.value = width
+        measurement_area = self._state_mapper.resolve_measurement_area_fields(
+            width=self._widgets.measurement_area_width_widget.value,
+            height=self._widgets.measurement_area_height_widget.value,
+        )
+        if self._widgets.measurement_area_width_widget.value != measurement_area.width_px:
+            self._widgets.measurement_area_width_widget.value = measurement_area.width_px
             return
-        if self._widgets.measurement_area_height_widget.value != height:
-            self._widgets.measurement_area_height_widget.value = height
+        if self._widgets.measurement_area_height_widget.value != measurement_area.height_px:
+            self._widgets.measurement_area_height_widget.value = measurement_area.height_px
             return
         state = self._get_ui_state()
-        legacy_side = int(min(width, height))
         if (
-            getattr(state, "measurement_area_width_px", None) == int(width)
-            and getattr(state, "measurement_area_height_px", None) == int(height)
-            and state.measurement_square_side_px == legacy_side
+            getattr(state, "measurement_area_width_px", None) == measurement_area.width_px
+            and getattr(state, "measurement_area_height_px", None) == measurement_area.height_px
+            and state.measurement_square_side_px == measurement_area.square_side_px
         ):
             return
         self._set_ui_state(
             replace(
                 state,
-                measurement_square_side_px=legacy_side,
-                measurement_area_width_px=int(width),
-                measurement_area_height_px=int(height),
+                measurement_square_side_px=measurement_area.square_side_px,
+                measurement_area_width_px=measurement_area.width_px,
+                measurement_area_height_px=measurement_area.height_px,
             )
         )
         self._trigger_measurement_rebuild_if_needed()
@@ -140,6 +144,50 @@ class observation_settings_controller_t:
         self._set_ui_state(replace(state, compass_scale_pct=value))
         self._trigger_compass_info_rebuild_if_needed()
 
+    def on_geometry_text_scale_changed(self) -> None:
+        value = int(self._state_mapper.normalize_scale_pct(self._widgets.geometry_text_scale_widget.value))
+        if self._widgets.geometry_text_scale_widget.value != value:
+            self._widgets.geometry_text_scale_widget.value = value
+            return
+        state = self._get_ui_state()
+        if getattr(state, "geometry_text_scale_pct", 100) == value:
+            return
+        self._set_ui_state(replace(state, geometry_text_scale_pct=value))
+        self._trigger_geometry_rebuild_if_needed()
+
+    def on_ecliptic_text_scale_changed(self) -> None:
+        value = int(self._state_mapper.normalize_scale_pct(self._widgets.ecliptic_text_scale_widget.value))
+        if self._widgets.ecliptic_text_scale_widget.value != value:
+            self._widgets.ecliptic_text_scale_widget.value = value
+            return
+        state = self._get_ui_state()
+        if getattr(state, "ecliptic_text_scale_pct", 100) == value:
+            return
+        self._set_ui_state(replace(state, ecliptic_text_scale_pct=value))
+        self._trigger_ecliptic_rebuild_if_needed()
+
+    def on_geometry_weight_changed(self) -> None:
+        value = int(self._state_mapper.normalize_scale_pct(self._widgets.geometry_weight_widget.value))
+        if self._widgets.geometry_weight_widget.value != value:
+            self._widgets.geometry_weight_widget.value = value
+            return
+        state = self._get_ui_state()
+        if getattr(state, "geometry_weight_pct", 100) == value:
+            return
+        self._set_ui_state(replace(state, geometry_weight_pct=value))
+        self._trigger_geometry_rebuild_if_needed()
+
+    def on_ecliptic_weight_changed(self) -> None:
+        value = int(self._state_mapper.normalize_scale_pct(self._widgets.ecliptic_weight_widget.value))
+        if self._widgets.ecliptic_weight_widget.value != value:
+            self._widgets.ecliptic_weight_widget.value = value
+            return
+        state = self._get_ui_state()
+        if getattr(state, "ecliptic_weight_pct", 100) == value:
+            return
+        self._set_ui_state(replace(state, ecliptic_weight_pct=value))
+        self._trigger_ecliptic_rebuild_if_needed()
+
     def on_compass_weight_changed(self) -> None:
         value = int(self._state_mapper.normalize_scale_pct(self._widgets.compass_weight_widget.value))
         if self._widgets.compass_weight_widget.value != value:
@@ -162,6 +210,13 @@ class observation_settings_controller_t:
         self._set_ui_state(replace(state, measurement_area_visible=value))
         self._trigger_measurement_rebuild_if_needed()
 
+    def on_measurement_area_background_changed(self) -> None:
+        value = bool(self._widgets.measurement_area_background_widget.value)
+        state = self._get_ui_state()
+        if state.measurement_area_background != value:
+            self._set_ui_state(replace(state, measurement_area_background=value))
+            self._trigger_measurement_rebuild_if_needed()
+
     def on_measurement_area_weight_changed(self) -> None:
         value = int(self._state_mapper.normalize_scale_pct(self._widgets.measurement_area_weight_widget.value))
         if self._widgets.measurement_area_weight_widget.value != value:
@@ -172,6 +227,76 @@ class observation_settings_controller_t:
             return
         self._set_ui_state(replace(state, measurement_area_weight_pct=value))
         self._trigger_measurement_rebuild_if_needed()
+
+    def on_measurement_area_color_changed(self) -> None:
+        self._apply_color_setting(
+            widget=self._widgets.color_widgets.measurement_area,
+            palette_attr="measurement_area",
+            rebuild=self._trigger_measurement_rebuild_if_needed,
+        )
+
+    def on_measurement_labels_color_changed(self) -> None:
+        self._apply_color_setting(
+            widget=self._widgets.color_widgets.measurement_labels,
+            palette_attr="measurement_labels",
+            rebuild=self._trigger_measurement_rebuild_if_needed,
+        )
+
+    def on_compass_axes_color_changed(self) -> None:
+        self._apply_color_setting(
+            widget=self._widgets.color_widgets.compass_axes,
+            palette_attr="compass_axes",
+            rebuild=self._trigger_compass_info_rebuild_if_needed,
+        )
+
+    def on_sun_direction_color_changed(self) -> None:
+        self._apply_color_setting(
+            widget=self._widgets.color_widgets.sun_direction,
+            palette_attr="sun_direction",
+            rebuild=self._trigger_compass_info_rebuild_if_needed,
+        )
+
+    def on_info_color_changed(self) -> None:
+        self._apply_color_setting(
+            widget=self._widgets.color_widgets.info,
+            palette_attr="info",
+            rebuild=self._trigger_compass_info_rebuild_if_needed,
+        )
+
+    def on_geometry_coma_color_changed(self) -> None:
+        self._apply_color_setting(
+            widget=self._widgets.color_widgets.geometry_coma,
+            palette_attr="geometry_coma",
+            rebuild=self._trigger_geometry_views_rebuild_if_needed,
+        )
+
+    def on_geometry_orbit_color_changed(self) -> None:
+        self._apply_color_setting(
+            widget=self._widgets.color_widgets.geometry_orbit,
+            palette_attr="geometry_orbit",
+            rebuild=self._trigger_geometry_views_rebuild_if_needed,
+        )
+
+    def on_geometry_sun_color_changed(self) -> None:
+        self._apply_color_setting(
+            widget=self._widgets.color_widgets.geometry_sun,
+            palette_attr="geometry_sun",
+            rebuild=self._trigger_geometry_views_rebuild_if_needed,
+        )
+
+    def on_geometry_text_color_changed(self) -> None:
+        self._apply_color_setting(
+            widget=self._widgets.color_widgets.geometry_text,
+            palette_attr="geometry_text",
+            rebuild=self._trigger_geometry_info_rebuild_if_needed,
+        )
+
+    def on_author_color_changed(self) -> None:
+        self._apply_color_setting(
+            widget=self._widgets.color_widgets.author,
+            palette_attr="author",
+            rebuild=self._trigger_author_rebuild_if_needed,
+        )
 
     def on_measurement_text_settings_changed(self) -> None:
         state = self._get_ui_state()
@@ -211,6 +336,66 @@ class observation_settings_controller_t:
         self._apply_block_position_preset(
             block_attr="compass_block",
             block_widgets=self._widgets.compass_block_widgets,
+        )
+
+    def on_geometry_settings_changed(self) -> None:
+        state = self._get_ui_state()
+        normalized = self._normalized_block_from_widgets(
+            block_widgets=self._widgets.geometry_block_widgets,
+            fallback=state.geometry_block,
+        )
+        if state.geometry_block == normalized:
+            return
+        scale_changed = int (state.geometry_block.scale_pct) != int (normalized.scale_pct)
+        self._set_ui_state(replace(state, geometry_block=normalized))
+        self._trigger_geometry_rebuild_if_needed(
+            debounce_ms = self._SCALE_REBUILD_DEBOUNCE_MS if scale_changed else None,
+        )
+
+    def on_ecliptic_settings_changed(self) -> None:
+        state = self._get_ui_state()
+        normalized = self._normalized_block_from_widgets(
+            block_widgets=self._widgets.ecliptic_block_widgets,
+            fallback=state.ecliptic_block,
+        )
+        if state.ecliptic_block == normalized:
+            return
+        scale_changed = int (state.ecliptic_block.scale_pct) != int (normalized.scale_pct)
+        self._set_ui_state(replace(state, ecliptic_block=normalized))
+        self._trigger_ecliptic_rebuild_if_needed(
+            debounce_ms = self._SCALE_REBUILD_DEBOUNCE_MS if scale_changed else None,
+        )
+
+    def on_geometry_position_changed(self) -> None:
+        self._apply_block_position_preset(
+            block_attr="geometry_block",
+            block_widgets=self._widgets.geometry_block_widgets,
+        )
+
+    def on_ecliptic_position_changed(self) -> None:
+        self._apply_block_position_preset(
+            block_attr="ecliptic_block",
+            block_widgets=self._widgets.ecliptic_block_widgets,
+        )
+
+    def on_geometry_info_settings_changed(self) -> None:
+        state = self._get_ui_state()
+        normalized = self._normalized_block_from_widgets(
+            block_widgets=self._widgets.geometry_info_block_widgets,
+            fallback=state.geometry_info_block,
+        )
+        if state.geometry_info_block == normalized:
+            return
+        scale_changed = int (state.geometry_info_block.scale_pct) != int (normalized.scale_pct)
+        self._set_ui_state(replace(state, geometry_info_block=normalized))
+        self._trigger_geometry_info_rebuild_if_needed(
+            debounce_ms = self._SCALE_REBUILD_DEBOUNCE_MS if scale_changed else None,
+        )
+
+    def on_geometry_info_position_changed(self) -> None:
+        self._apply_block_position_preset(
+            block_attr="geometry_info_block",
+            block_widgets=self._widgets.geometry_info_block_widgets,
         )
 
     def on_info_settings_changed(self) -> None:
@@ -313,6 +498,26 @@ class observation_settings_controller_t:
         resolved_mode = "full"
         self._schedule_rebuild(layer_adapter, resolved_mode)
 
+    def _apply_color_setting(
+        self,
+        *,
+        widget,
+        palette_attr: str,
+        rebuild: Callable[[], None],
+    ) -> None:
+        state = self._get_ui_state()
+        palette = scene_palette.normalize(getattr(state, "palette", None))
+        fallback = str(getattr(palette, palette_attr))
+        value = scene_palette.normalize_color(getattr(widget, "value", fallback), fallback)
+        if getattr(widget, "value", None) != value:
+            widget.value = value
+            return
+        if getattr(palette, palette_attr) == value:
+            return
+        updated_palette = replace(palette, **{palette_attr: value})
+        self._set_ui_state(replace(state, palette=updated_palette))
+        rebuild()
+
     def _trigger_scale_rebuild_if_needed(self) -> None:
         if self._is_restoring_layer_ui_state():
             return
@@ -357,6 +562,28 @@ class observation_settings_controller_t:
         resolved_mode = "compass_info"
         self._schedule_rebuild(layer_adapter, resolved_mode, debounce_ms)
 
+    def _trigger_geometry_rebuild_if_needed(self, debounce_ms: int | None = None) -> None:
+        self._trigger_geometry_block_rebuild("geometry", debounce_ms)
+
+    def _trigger_ecliptic_rebuild_if_needed(self, debounce_ms: int | None = None) -> None:
+        self._trigger_geometry_block_rebuild("ecliptic", debounce_ms)
+
+    def _trigger_geometry_views_rebuild_if_needed(self) -> None:
+        self._trigger_geometry_rebuild_if_needed()
+
+    def _trigger_geometry_info_rebuild_if_needed(self, debounce_ms: int | None = None) -> None:
+        self._trigger_geometry_block_rebuild("geometry_info", debounce_ms)
+
+    def _trigger_geometry_block_rebuild(self, mode: str, debounce_ms: int | None) -> None:
+        if mode == "ecliptic":
+            mode = "geometry"
+        if self._is_restoring_layer_ui_state():
+            return
+        self._remember_active_layer_ui_state()
+        adapter = self._active_image_adapter()
+        if getattr(adapter, "is_valid", False):
+            self._schedule_rebuild(adapter, mode, debounce_ms)
+
     def cleanup(self) -> None:
         timer = self._rebuild_timer
         if timer is None:
@@ -366,7 +593,7 @@ class observation_settings_controller_t:
         except Exception:
             pass
         self._pending_rebuild_layer_adapter = None
-        self._pending_rebuild_mode = "full"
+        self._pending_rebuild_modes: set[str] = set()
 
     def _normalized_block_from_widgets(
         self,
@@ -427,6 +654,9 @@ class observation_settings_controller_t:
             else:
                 self._trigger_author_rebuild_if_needed()
             return
+        if block_attr in {"geometry_block", "geometry_info_block", "ecliptic_block"}:
+            self._trigger_geometry_block_rebuild(block_attr.removesuffix("_block"), None)
+            return
         if block_attr in {"compass_block", "info_block"}:
             self._trigger_compass_info_rebuild_if_needed()
             return
@@ -445,8 +675,11 @@ class observation_settings_controller_t:
             return None
 
     def _schedule_rebuild(self, layer_adapter, mode: str, debounce_ms: int | None = None) -> None:
+        previous = self._pending_rebuild_layer_adapter
+        if previous is not None and getattr(previous, "layer", previous) is not getattr(layer_adapter, "layer", layer_adapter):
+            self._pending_rebuild_modes.clear()
         self._pending_rebuild_layer_adapter = layer_adapter
-        self._pending_rebuild_mode = str(mode or "full")
+        self._pending_rebuild_modes.add(str(mode or "full"))
         timer = self._rebuild_timer
         if timer is None:
             self._flush_scheduled_rebuild()
@@ -459,10 +692,22 @@ class observation_settings_controller_t:
 
     def _flush_scheduled_rebuild(self) -> None:
         layer_adapter = self._pending_rebuild_layer_adapter
-        rebuild_mode = str(self._pending_rebuild_mode or "full")
+        modes = self._pending_rebuild_modes.copy()
         self._pending_rebuild_layer_adapter = None
-        self._pending_rebuild_mode = "full"
+        self._pending_rebuild_modes: set[str] = set()
         if not getattr(layer_adapter, "is_valid", False):
+            return
+        if "full" in modes:
+            modes = {"full"}
+        elif "compass_info" in modes:
+            modes.difference_update({"geometry", "geometry_info", "ecliptic"})
+        for mode in sorted(modes):
+            self._rebuild_for_mode(layer_adapter, mode)
+
+    def _rebuild_for_mode(self, layer_adapter, rebuild_mode: str) -> None:
+        if rebuild_mode in {"geometry", "geometry_info", "ecliptic"} and self._rebuild_geometry_overlays_for_layer is not None:
+            self._rebuild_geometry_overlays_for_layer(
+                layer_adapter=layer_adapter, block_key=rebuild_mode, update_status=False)
             return
         if rebuild_mode == "measurement":
             self._rebuild_measurement_overlays_for_layer(

@@ -10,6 +10,7 @@ from threei.processing.unsharp_backends import gaussian_blur
 
 MULTISCALE_UNSHARP_MIN_LEVELS = 3
 MULTISCALE_UNSHARP_MAX_LEVELS = 8
+_DEFAULT_MULTISCALE_UNSHARP_AMOUNTS = (1.0, 0.5, 0.0)
 UNSHARP_THRESHOLD_MODE_HARD = "hard"
 UNSHARP_THRESHOLD_MODE_SOFT = "soft"
 UNSHARP_THRESHOLD_UNITS_DATA = "data"
@@ -50,9 +51,6 @@ def multiscale_unsharp_mask (
     image,
     base_sigma = 1.0,
     scale_ratio = 2.0,
-    fine_amount = 1.0,
-    mid_amount = 0.5,
-    coarse_amount = 0.0,
     threshold = 0.0,
     threshold_mode = UNSHARP_THRESHOLD_MODE_HARD,
     threshold_units = UNSHARP_THRESHOLD_UNITS_DATA,
@@ -65,18 +63,15 @@ def multiscale_unsharp_mask (
     sigmas = multiscale_sigmas (
         base_sigma,
         scale_ratio,
-        levels = level_count,
+        level_count,
     )
     amounts = multiscale_level_amounts (
-        levels = level_count,
-        level_amounts = level_amounts,
-        fine_amount = fine_amount,
-        mid_amount = mid_amount,
-        coarse_amount = coarse_amount,
+        level_count,
+        level_amounts,
     )
     required_indices = multiscale_required_blur_indices (
-        levels = level_count,
-        level_amounts = amounts,
+        level_count,
+        amounts,
     )
     if not required_indices:
         return image_arr.copy ()
@@ -140,7 +135,7 @@ def apply_unsharp_threshold (
     effective_threshold = resolved_unsharp_threshold (
         detail_arr,
         threshold_value,
-        units = units,
+        units,
     )
     if effective_threshold <= 0.0:
         return detail_arr
@@ -153,7 +148,6 @@ def apply_unsharp_threshold (
 def resolved_unsharp_threshold (
     detail,
     threshold = 0.0,
-    *,
     units = UNSHARP_THRESHOLD_UNITS_DATA,
 ) -> float:
     threshold_value = _float_or_default (threshold, 0.0)
@@ -206,12 +200,9 @@ def multiscale_sigmas (
 def multiscale_level_amounts (
     levels = MULTISCALE_UNSHARP_MIN_LEVELS,
     level_amounts = None,
-    fine_amount = 1.0,
-    mid_amount = 0.5,
-    coarse_amount = 0.0,
 ) -> tuple [float, ...]:
     level_count = normalized_multiscale_levels (levels)
-    defaults = (fine_amount, mid_amount, coarse_amount)
+    defaults = _DEFAULT_MULTISCALE_UNSHARP_AMOUNTS
     explicit_amounts = _amount_sequence (level_amounts)
     resolved = []
     for index in range (level_count):
@@ -230,8 +221,8 @@ def multiscale_required_blur_indices (
 ) -> tuple [int, ...]:
     level_count = normalized_multiscale_levels (levels)
     amounts = multiscale_level_amounts (
-        levels = level_count,
-        level_amounts = level_amounts,
+        level_count,
+        level_amounts,
     )
     required: set [int] = set ()
     for index, amount in enumerate (amounts):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import threei.observation.overlay.scene_model as scene_model
 from dataclasses import dataclass
 from typing import Any
+from threei.observation.geometry import geometry_t
 
 import threei.observation.overlay.context_model as context_model
 import threei.observation.overlay.panel_state as panel_state
@@ -32,6 +33,8 @@ class _compass_result_t:
     failed_observer_attempts: tuple [str, ...] = ()
     error: str = ""
     target_distance_au: float | None = None
+    geometry: geometry_t | None = None
+    geometry_reason: str = ""
 
 
 @dataclass (frozen = True)
@@ -202,6 +205,9 @@ class compass_info_apply_request_t:
     render_settings: render_contracts.settings_t
     compass_scene: object
     info_scene: object
+    geometry_scene: scene_model.scene_t | None = None
+    geometry_info_scene: scene_model.scene_t | None = None
+    ecliptic_scene: scene_model.scene_t | None = None
 
 
 @dataclass(frozen=True, slots=True)

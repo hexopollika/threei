@@ -62,3 +62,90 @@ __all__ = [
     "mfsr_recommendation_t",
     "recommended_mfsr_settings",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class profile_t:
+    values: tuple[tuple[str, int | float], ...]
+    explanation: str
+
+
+def band_hint(metadata: dict) -> str | None:
+    """Visible header grouping only; reconstruction still validates source FITS."""
+    identity = metadata.get('band_id')
+    if isinstance(identity, str) and identity.strip():
+        return identity.strip()
+    header = metadata.get('fits_header_summary')
+    if not isinstance(header, dict):
+        return None
+    instrument = str(header.get('INSTRUME', '') or '').strip()
+    if not instrument:
+        return None
+    keys = ('FILTER',) if 'FILTER' in header else ('FILTER1', 'FILTER2')
+    filters = []
+    for key in keys:
+        value = str(header.get(key, '') or '').strip()
+        if not value or value.lower() in ('none', 'unknown', 'n/a'):
+            if key in header:
+                return None
+            continue
+        if not value.lower().startswith(('open', 'clear')):
+            filters.append(value)
+    return instrument+':'+ '+'.join(filters) if filters else None
+
+
+def starting_profile(mode: str, bands: tuple[str | None, ...]) -> profile_t | None:
+    if len(bands) < 2:
+        return None
+    if mode in ('classic', 'single_band'):
+        recommendation = recommended_mfsr_settings(len(bands))
+        assert recommendation is not None
+        return profile_t((('scale_spin', recommendation.scale),
+                          ('pixfrac_spin', recommendation.pixfrac),
+                          ('ibp_iters_spin', recommendation.ibp_iters),
+                          ('ibp_step_spin', recommendation.ibp_step)),
+                         format_mfsr_recommendation_text(len(bands), recommendation)
+                         +' Count-based heuristic; shifts and noise are not assessed.')
+    counts = {band: bands.count(band) for band in dict.fromkeys(bands) if band is not None}
+    unknown = bands.count(None)
+    if mode == 'single_band_psf':
+        minimum = len(bands) if len(counts) <= 1 and not unknown else 1
+    elif mode == 'multi_band':
+        minimum = min(counts.values()) if counts and not unknown else 1
+    else:
+        return None
+    scale = 1 if minimum < 4 else 2
+    values = (('scale_spin', scale), ('psf_regularization', .01), ('psf_iterations', 500))
+    if mode == 'multi_band':
+        values += (('multiband_components', 1),)
+    grouping = ', '.join(f'{band}: {count}' for band, count in counts.items())
+    if unknown:
+        grouping += f'; {unknown} unknown filter(s)'
+    text = (f'Starting profile: {len(bands)} frames; header groups [{grouping}]. '
+            f'Scale {scale}, regularization 0.01, iteration cap 500.')
+    if mode == 'multi_band':
+        text += ' One shared component; coupling is selected separately.'
+    text += (' Count-based heuristic, not a fitted optimum or resolution estimate. '
+             'Shifts, noise and PSF quality are not assessed; inspect convergence and residuals. '
+             'Solver and scene assumption are unchanged.')
+    return profile_t(values, text)
+
+
+COUPLING_PROFILES: tuple[tuple[str, str, float], ...] = (
+    ('off', 'No coupling — control (0)', 0.),
+    ('weak', 'Weak (0.003)', .003),
+    ('moderate', 'Moderate (0.01)', .01),
+    ('strong', 'Strong — experimental (0.03)', .03),
+)
+
+
+def coupling_value(key: str) -> float | None:
+    return next((value for identity, _, value in COUPLING_PROFILES if identity == key), None)
+
+
+def coupling_choice(value: float) -> str:
+    return next((identity for identity, _, number in COUPLING_PROFILES if number == value), 'custom')
+
+
+def coupling_available(key: str, value: float) -> bool:
+    return key == 'custom' or coupling_value(key) == value

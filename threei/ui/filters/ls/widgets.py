@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
-from magicgui.widgets import ComboBox, Container, FloatSlider, IntSlider, Label
+from magicgui.widgets import CheckBox, ComboBox, Container, FloatSlider, IntSlider, Label
 from qtpy.QtWidgets import QFormLayout, QTabWidget, QVBoxLayout, QWidget
 
 from threei.ui.filters.ls.params import (
@@ -36,13 +36,11 @@ def _default_rotation_backend_for_ui() -> str:
 class ls_panel_widgets_t:
     _TAB_MODES = ("classic", "ghost_aware")
     _GHOST_FORM_ROWS = (
-        ("angle spread", "mags_angle_delta_deg"),
-        ("ghost suppression", "mags_suppression_strength"),
-        ("ghost response", "mags_ghost_response_gamma"),
-        ("ghost selectivity", "mags_ghost_selectivity"),
-        ("preserve guard", "mags_preserve_guard"),
-        ("uncertainty guard", "mags_uncertainty_guard"),
-        ("score smoothing", "mags_score_smoothing_sigma_px"),
+        ("Display", "mags_output_mode"),
+        ("Show highlights", "mags_show_highlights"),
+        ("Angle span, ±°", "mags_angle_span_deg"),
+        ("Threshold, σ", "mags_threshold_sigma"),
+        ("Suppression strength", "mags_suppression_strength"),
     )
 
     def __init__(self, on_change):
@@ -97,68 +95,20 @@ class ls_panel_widgets_t:
             value=backend_status,
             label="",
         )
-        self.mags_angle_delta_deg = FloatSlider(
-            name="mags_angle_delta_deg",
-            label="",
-            value=_DEFAULT_MAGS_ANGLE_DELTA_DEG,
-            min=0.0,
-            max=2.0,
-            step=0.05,
-            tracking=False,
+        self.mags_output_mode = ComboBox(
+            name="mags_output_mode", label="", choices=[("Highlight", "highlight"), ("Suppress", "suppress")],
+            value="highlight",
+        )
+        self.mags_show_highlights = CheckBox(name="mags_show_highlights", label="", value=True)
+        self.mags_angle_span_deg = FloatSlider(
+            name="mags_angle_span_deg", label="", value=6.0, min=0, max=30, step=0.5, tracking=False,
+        )
+        self.mags_threshold_sigma = FloatSlider(
+            name="mags_threshold_sigma", label="", value=3.0, min=1, max=10, step=0.25, tracking=False,
         )
         self.mags_suppression_strength = FloatSlider(
-            name="mags_suppression_strength",
-            label="",
-            value=_DEFAULT_MAGS_SUPPRESSION_STRENGTH,
-            min=0.0,
-            max=1.0,
-            step=0.05,
-            tracking=True,
-        )
-        self.mags_score_smoothing_sigma_px = FloatSlider(
-            name="mags_score_smoothing_sigma_px",
-            label="",
-            value=_DEFAULT_MAGS_SCORE_SMOOTHING_SIGMA_PX,
-            min=0.0,
-            max=4.0,
-            step=0.05,
-            tracking=False,
-        )
-        self.mags_ghost_response_gamma = FloatSlider(
-            name="mags_ghost_response_gamma",
-            label="",
-            value=_DEFAULT_MAGS_GHOST_RESPONSE_GAMMA,
-            min=0.25,
-            max=2.0,
-            step=0.05,
-            tracking=True,
-        )
-        self.mags_ghost_selectivity = FloatSlider(
-            name="mags_ghost_selectivity",
-            label="",
-            value=_DEFAULT_MAGS_GHOST_SELECTIVITY,
-            min=0.0,
-            max=0.5,
-            step=0.01,
-            tracking=True,
-        )
-        self.mags_preserve_guard = FloatSlider(
-            name="mags_preserve_guard",
-            label="",
-            value=_DEFAULT_MAGS_PRESERVE_GUARD,
-            min=0.0,
-            max=3.0,
-            step=0.05,
-            tracking=True,
-        )
-        self.mags_uncertainty_guard = FloatSlider(
-            name="mags_uncertainty_guard",
-            label="",
-            value=_DEFAULT_MAGS_UNCERTAINTY_GUARD,
-            min=0.0,
-            max=3.0,
-            step=0.05,
-            tracking=True,
+            name="mags_suppression_strength", label="", value=0.7, min=0, max=1, step=0.05,
+            tracking=True, enabled=False,
         )
 
     @classmethod
@@ -200,22 +150,17 @@ class ls_panel_widgets_t:
             self._form_tab_page(
                 status=Label(
                     name="ghost_status",
-                    value="Multi-angle ghost suppression",
+                    value="Experimental: orange ghost · purple overlap · yellow uncertain.",
                     label="",
                 ),
                 rows=[
-                    ("angle spread", self.mags_angle_delta_deg),
-                    ("ghost suppression", self.mags_suppression_strength),
-                    ("ghost response", self.mags_ghost_response_gamma),
-                    ("ghost selectivity", self.mags_ghost_selectivity),
-                    ("preserve guard", self.mags_preserve_guard),
-                    ("uncertainty guard", self.mags_uncertainty_guard),
-                    ("score smoothing", self.mags_score_smoothing_sigma_px),
+                    (title, getattr(self, name)) for title, name in self._GHOST_FORM_ROWS
                 ],
             ),
             "MAGS",
         )
-        self._tabs.setTabToolTip(mags_index, "Multi-angle ghost suppression")
+        self._tabs.setTabEnabled(mags_index, False)
+        self._tabs.setTabToolTip(mags_index, "MAGS is temporarily disabled")
         native_layout = self._widget.native.layout()
         native_layout.addWidget(self._tabs)
 
@@ -236,6 +181,7 @@ class ls_panel_widgets_t:
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 6, 0, 0)
         layout.setSpacing(6)
+        status.native.setWordWrap(True)
         layout.addWidget(status.native)
 
         form_layout = QFormLayout()
@@ -244,6 +190,9 @@ class ls_panel_widgets_t:
         for label, widget in rows:
             form_layout.addRow(str(label), widget.native)
         layout.addLayout(form_layout)
+        note = Label(value="Depends on radial background. Suppress protects overlaps and uncertain regions.", label="")
+        note.native.setWordWrap(True)
+        layout.addWidget(note.native)
         layout.addStretch(1)
         return page
 
@@ -254,15 +203,13 @@ class ls_panel_widgets_t:
             self.order,
             self.contrast_mode,
             self.rotation_backend,
-            self.mags_angle_delta_deg,
+            self.mags_show_highlights,
+            self.mags_angle_span_deg,
+            self.mags_threshold_sigma,
             self.mags_suppression_strength,
-            self.mags_ghost_response_gamma,
-            self.mags_ghost_selectivity,
-            self.mags_preserve_guard,
-            self.mags_uncertainty_guard,
-            self.mags_score_smoothing_sigma_px,
         ):
             widget.changed.connect(self._submit_current_values)
+        self.mags_output_mode.changed.connect(self._on_output_mode_changed)
         self._tabs.currentChanged.connect(self._on_tab_changed)
 
     def submit_current(self) -> None:
@@ -277,13 +224,11 @@ class ls_panel_widgets_t:
             "contrast_mode",
             "rotation_backend",
             "rotation_backend_status",
-            "mags_angle_delta_deg",
+            "mags_output_mode",
+            "mags_show_highlights",
+            "mags_angle_span_deg",
+            "mags_threshold_sigma",
             "mags_suppression_strength",
-            "mags_ghost_response_gamma",
-            "mags_ghost_selectivity",
-            "mags_preserve_guard",
-            "mags_uncertainty_guard",
-            "mags_score_smoothing_sigma_px",
         ):
             if not hasattr(self._widget, name):
                 setattr(self._widget, name, getattr(self, name))
@@ -292,6 +237,11 @@ class ls_panel_widgets_t:
         self._widget._ls_ghost_form_rows = tuple(self._GHOST_FORM_ROWS)
         self._widget._pipeline_dock_preferred_fraction = _LS_DOCK_PREFERRED_FRACTION
         self._widget._pipeline_dock_min_height_px = _LS_DOCK_MIN_HEIGHT_PX
+
+    def _on_output_mode_changed(self, *_args) -> None:
+        self.mags_suppression_strength.enabled = self.mags_output_mode.value == "suppress"
+        self.mags_show_highlights.enabled = self.mags_output_mode.value == "highlight"
+        self._submit_current_values()
 
     def _on_tab_changed(self, index: int) -> None:
         if 0 <= int(index) < len(self._TAB_MODES):
@@ -306,13 +256,12 @@ class ls_panel_widgets_t:
             order=self.order.value,
             contrast_mode=self.contrast_mode.value,
             rotation_backend=self.rotation_backend.value,
-            mags_angle_delta_deg=self.mags_angle_delta_deg.value,
+            mags_generation="v3",
+            mags_output_mode=self.mags_output_mode.value,
+            mags_show_highlights=self.mags_show_highlights.value,
+            mags_angle_span_deg=self.mags_angle_span_deg.value,
+            mags_threshold_sigma=self.mags_threshold_sigma.value,
             mags_suppression_strength=self.mags_suppression_strength.value,
-            mags_ghost_response_gamma=self.mags_ghost_response_gamma.value,
-            mags_ghost_selectivity=self.mags_ghost_selectivity.value,
-            mags_preserve_guard=self.mags_preserve_guard.value,
-            mags_uncertainty_guard=self.mags_uncertainty_guard.value,
-            mags_score_smoothing_sigma_px=self.mags_score_smoothing_sigma_px.value,
         )
 
 
@@ -376,6 +325,11 @@ class ls_panel_controller_t:
         mags_score_smoothing_sigma_px=_DEFAULT_MAGS_SCORE_SMOOTHING_SIGMA_PX,
         show_debug_layers=False,
         show_comparison_layers=False,
+        mags_generation="v3",
+        mags_output_mode="highlight",
+        mags_show_highlights=True,
+        mags_angle_span_deg=6.0,
+        mags_threshold_sigma=3.0,
     ):
         current_base_layer = self._current_base_layer()
         if current_base_layer is None:
@@ -388,6 +342,11 @@ class ls_panel_controller_t:
         request = {
             "base_layer": current_base_layer,
             **_ls_request_params_t(
+                mags_generation=str(mags_generation),
+                mags_output_mode=str(mags_output_mode),
+                mags_show_highlights=bool(mags_show_highlights),
+                mags_angle_span_deg=float(mags_angle_span_deg),
+                mags_threshold_sigma=float(mags_threshold_sigma),
                 mode=_normalized_ls_mode(mode),
                 angle=float(angle),
                 clip=float(clip),

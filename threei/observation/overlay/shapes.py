@@ -12,6 +12,25 @@ from threei.observation.overlay.scene.scene_normalization import observation_sce
 
 @dataclass (slots = True, frozen = True)
 class observation_component_ids_t:
+    measurement_area_background: str = "measurement_area_background"
+    measurement_text_background: str = "measurement_text_background"
+    compass_background: str = "compass_background"
+    info_background: str = "info_background"
+    author_background: str = "author_background"
+    geometry_info_background: str = "geometry_info_background"
+    ecliptic_background: str = "ecliptic_background"
+    geometry_background: str = "geometry_background"
+    ecliptic_outline: str = "ecliptic_outline"
+    ecliptic_coma: str = "ecliptic_coma"
+    ecliptic_orbit: str = "ecliptic_orbit"
+    ecliptic_sun: str = "ecliptic_sun"
+    ecliptic_telescope: str = "ecliptic_telescope"
+    ecliptic_labels: str = "ecliptic_labels"
+    geometry_outline: str = "geometry_outline"
+    geometry_coma: str = "geometry_coma"
+    geometry_orbit: str = "geometry_orbit"
+    geometry_sun: str = "geometry_sun"
+    geometry_labels: str = "geometry_labels"
     compass_group: str = "compass_group"
     info_group: str = "info_group"
     measurement_group: str = "measurement_group"
@@ -33,9 +52,30 @@ class observation_component_ids_t:
     layout_border: str = "layout_border"
 
     @property
+    def backgrounds(self) -> tuple[str, ...]:
+        return (self.geometry_background, self.ecliptic_background,
+                self.measurement_area_background, self.measurement_text_background,
+                self.compass_background, self.info_background, self.author_background,
+                self.geometry_info_background)
+
+    @property
+    def ecliptic_components(self) -> tuple[str, ...]:
+        return (self.ecliptic_background, self.ecliptic_outline, self.ecliptic_coma, self.ecliptic_orbit,
+                self.ecliptic_sun, self.ecliptic_telescope, self.ecliptic_labels)
+
+    @property
+    def geometry_components(self) -> tuple[str, ...]:
+        return (self.geometry_background, self.geometry_outline, self.geometry_coma, self.geometry_orbit, self.geometry_sun)
+
+    @property
+    def geometry_info_components(self) -> tuple[str, ...]:
+        return (self.geometry_info_background, self.geometry_labels,)
+
+    @property
     def compass_components (self) -> tuple [str, ...]:
         return (
             self.layout_border,
+            self.compass_background,
             self.compass_group,
             self.direction_arrow,
             self.direction_label,
@@ -52,6 +92,7 @@ class observation_component_ids_t:
     def info_components (self) -> tuple [str, ...]:
         return (
             self.layout_border,
+            self.info_background,
             self.info_group,
             self.info_label,
         )
@@ -59,6 +100,8 @@ class observation_component_ids_t:
     @property
     def measurement_components (self) -> tuple [str, ...]:
         return (
+            self.measurement_area_background,
+            self.measurement_text_background,
             self.measurement_group,
             self.measurement_border,
             self.measurement_size_label,
@@ -67,6 +110,7 @@ class observation_component_ids_t:
     @property
     def author_components (self) -> tuple [str, ...]:
         return (
+            self.author_background,
             self.measurement_processing_label,
         )
 

@@ -2,10 +2,22 @@
 # Licensed under the MIT License
 from __future__ import annotations
 
-from abc import ABC
+from dataclasses import dataclass
 
 
-class derived_image_panel_factory_base_t (ABC):
+@dataclass (slots = True, frozen = True)
+class derived_image_panel_request_t:
+    tool_type: object
+    base_layer: object
+    on_output_layer: object
+    job_key: object
+    base_layer_getter: object = None
+    preview_size_getter: object = None
+    target_center_getter: object = None
+    mask_snapshot_getter: object = None
+
+
+class derived_image_panel_factory_base_t:
     PANEL_TYPES: dict [str, type] = {}
     TOOL_KIND = "derived image tool"
 
@@ -16,11 +28,13 @@ class derived_image_panel_factory_base_t (ABC):
         compute_manager,
         preview_size_getter = None,
         target_center_getter = None,
+        mask_snapshot_getter = None,
     ):
         self.viewer = viewer
         self.compute_manager = compute_manager
         self.preview_size_getter = preview_size_getter
         self.target_center_getter = target_center_getter
+        self.mask_snapshot_getter = mask_snapshot_getter
 
     def _panel_for (self, tool_type: str):
         panel_cls = self.PANEL_TYPES.get (str (tool_type))
@@ -30,30 +44,28 @@ class derived_image_panel_factory_base_t (ABC):
 
     def _create_panel (
         self,
-        tool_type,
-        base_layer,
-        on_output_layer,
-        *,
-        job_key,
-        base_layer_getter = None,
-        preview_size_getter = None,
-        target_center_getter = None,
+        request: derived_image_panel_request_t,
     ):
-        panel_cls = self._panel_for (tool_type)
+        panel_cls = self._panel_for (request.tool_type)
         return panel_cls.create (
             self.viewer,
-            base_layer,
-            on_output_layer,
+            request.base_layer,
+            request.on_output_layer,
             compute_manager = self.compute_manager,
-            job_key = job_key,
-            base_layer_getter = base_layer_getter,
+            job_key = request.job_key,
+            base_layer_getter = request.base_layer_getter,
             preview_size_getter = self._resolved_preview_size_getter (
-                preview_size_getter,
+                request.preview_size_getter,
             ),
             target_center_getter = self._resolved_target_center_getter (
-                base_layer,
-                base_layer_getter = base_layer_getter,
-                target_center_getter = target_center_getter,
+                request.base_layer,
+                base_layer_getter = request.base_layer_getter,
+                target_center_getter = request.target_center_getter,
+            ),
+            mask_snapshot_getter = (
+                request.mask_snapshot_getter
+                if callable (request.mask_snapshot_getter)
+                else self.mask_snapshot_getter
             ),
         )
 
@@ -90,4 +102,5 @@ class derived_image_panel_factory_base_t (ABC):
 
 __all__ = [
     "derived_image_panel_factory_base_t",
+    "derived_image_panel_request_t",
 ]

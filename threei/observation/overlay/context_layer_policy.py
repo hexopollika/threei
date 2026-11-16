@@ -2,13 +2,22 @@
 # Licensed under the MIT License
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from astropy.wcs import WCS
 
 import threei.observation.overlay.context_cache as context_cache
-from threei.ui.layers import image_layer_adapter_t
+from threei.observation.overlay.layer_adapter import (
+    layer_metadata_adapter_protocol_t,
+    object_layer_metadata_adapter_t,
+)
+from threei.spatial_reference import (
+    SPATIAL_REFERENCE_HEADER_CARDS_KEY,
+    SPATIAL_REFERENCE_TYPE_KEY,
+    spatial_reference_wcs,
+)
 
 
 class observation_context_layer_policy_t:
@@ -16,17 +25,19 @@ class observation_context_layer_policy_t:
         self,
         *,
         derived_wcs_metadata_keys: tuple [str, ...],
-        image_layer_adapter_factory: Callable[..., image_layer_adapter_t] = image_layer_adapter_t,
+        layer_adapter_factory: Callable[..., layer_metadata_adapter_protocol_t] = (
+            object_layer_metadata_adapter_t
+        ),
     ) -> None:
         self._derived_wcs_metadata_keys = tuple (str (key) for key in derived_wcs_metadata_keys)
-        self._image_layer_adapter_factory = image_layer_adapter_factory
+        self._layer_adapter_factory = layer_adapter_factory
 
     def cache_key_for_layer (
         self,
         layer,
     ) -> Optional[context_cache.key_t]:
         try:
-            layer_adapter = self._image_layer_adapter_factory (layer)
+            layer_adapter = self._layer_adapter_factory (layer)
         except Exception:
             return None
         if not layer_adapter.is_valid:
@@ -54,21 +65,20 @@ class observation_context_layer_policy_t:
 
     def wcs_override_cache_token (
         self,
-        layer_adapter: image_layer_adapter_t,
+        layer_adapter: layer_metadata_adapter_protocol_t,
     ) -> str:
-        override_wcs = self.wcs_override_from_metadata (
-            layer_adapter.ensure_metadata () if layer_adapter.is_valid else {},
-        )
-        if override_wcs is None:
+        if not layer_adapter.is_valid:
             return ""
-        return f"{type (override_wcs).__name__}:{id (override_wcs)}"
+        return self._wcs_override_cache_token_from_metadata (
+            layer_adapter.ensure_metadata (),
+        )
 
     def layer_wcs_override (
         self,
         layer,
     ) -> Optional[WCS]:
         try:
-            layer_adapter = self._image_layer_adapter_factory (layer)
+            layer_adapter = self._layer_adapter_factory (layer)
         except Exception:
             return None
         if not layer_adapter.is_valid:
@@ -88,6 +98,50 @@ class observation_context_layer_policy_t:
                 return wcs
         return None
 
+    def _wcs_override_cache_token_from_metadata (
+        self,
+        metadata: dict[str, Any],
+    ) -> str:
+        if not isinstance (metadata, dict):
+            return ""
+        for key in self._derived_wcs_metadata_keys:
+            token = self._wcs_override_cache_token (metadata.get (key))
+            if token:
+                return token
+        return ""
+
+    @classmethod
+    def _wcs_override_cache_token (
+        cls,
+        candidate,
+    ) -> str:
+        if isinstance (candidate, dict):
+            token = cls._spatial_reference_cache_token (candidate)
+            if token:
+                return token
+
+        wcs = cls._normalized_wcs_override (candidate)
+        if wcs is None:
+            return ""
+        return f"{type (wcs).__name__}:{id (wcs)}"
+
+    @staticmethod
+    def _spatial_reference_cache_token (
+        candidate: dict[str, Any],
+    ) -> str:
+        if spatial_reference_wcs (candidate) is None:
+            return ""
+        cards = candidate.get (SPATIAL_REFERENCE_HEADER_CARDS_KEY)
+        if not isinstance (cards, (tuple, list)):
+            return ""
+        cards_text = "\n".join (str (card) for card in cards)
+        if not cards_text:
+            return ""
+        digest = sha256 (cards_text.encode ("utf-8")).hexdigest ()
+        reference_type = str (candidate.get (SPATIAL_REFERENCE_TYPE_KEY, ""))
+        schema_version = str (candidate.get ("schema_version", ""))
+        return f"{reference_type}:v{schema_version}:{digest}"
+
     @staticmethod
     def _fits_file_stamp (fits_path: str) -> tuple [int, int] | None:
         path_text = str (fits_path or "").strip ()
@@ -106,6 +160,9 @@ class observation_context_layer_policy_t:
     def _normalized_wcs_override (
         candidate,
     ) -> Optional[WCS]:
+        wcs = spatial_reference_wcs (candidate)
+        if wcs is not None:
+            return wcs
         if not isinstance (candidate, WCS):
             return None
         try:

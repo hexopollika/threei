@@ -74,6 +74,8 @@ def rotate_image_window(
     output_window_yx: tuple[int, int, int, int] | None,
 ) -> np.ndarray:
     source = as_scientific_float_array(image)
+    if source.ndim != 2 or source.size == 0 or not np.all(np.isfinite(source)):
+        raise ValueError("LS requires a non-empty finite 2D image; NaN/Inf masks are not supported")
     matrix = rotation_matrix(np.radians(float(angle_deg)), source.dtype)
     scipy_offset = np.asarray(rotation_offset(matrix, center_yx), dtype=matrix.dtype)
     window = normalize_output_window_yx(output_window_yx, source.shape)

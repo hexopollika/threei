@@ -1,13 +1,23 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import threei.observation.overlay.panel_state as panel_state
+import threei.observation.overlay.render_contracts as render_contracts
+import threei.observation.overlay.scene.palette as scene_palette
 from threei.ui.observation.font_manager import observation_font_manager_t
 from threei.ui.observation.panel_defaults import (
     observation_panel_block_defaults_t,
     observation_panel_defaults_t,
 )
+
+
+@dataclass(slots=True, frozen=True)
+class measurement_area_fields_t:
+    width_px: int
+    height_px: int
+    square_side_px: int
 
 
 class mapper_t:
@@ -34,6 +44,9 @@ class mapper_t:
         "compass_block": "top_left",
         "info_block": "bottom_left",
         "author_block": "bottom_right",
+        "geometry_block": "bottom_right",
+        "geometry_info_block": "bottom_right",
+        "ecliptic_block": "top_right",
     }
 
     def __init__(
@@ -80,6 +93,31 @@ class mapper_t:
             measurement_area_width_px=self.MEASUREMENT_SQUARE_SIDE_DEFAULT,
             measurement_area_height_px=self.MEASUREMENT_SQUARE_SIDE_DEFAULT,
             overlay_enabled=False,
+            palette=scene_palette.DEFAULT,
+        )
+
+    @staticmethod
+    def render_settings(ui_state: panel_state.root_t) -> render_contracts.settings_t:
+        return render_contracts.settings_t(
+            bool(ui_state.measurement_area_visible),
+            int(ui_state.measurement_area_weight_pct),
+            ui_state.measurement_text_block,
+            ui_state.compass_block,
+            ui_state.info_block,
+            ui_state.author_block,
+            show_display_line=bool(ui_state.show_display_line),
+            text_scale_pct=int(ui_state.text_scale_pct),
+            compass_scale_pct=int(ui_state.compass_scale_pct),
+            compass_weight_pct=int(ui_state.compass_weight_pct),
+            palette=ui_state.palette,
+            geometry_block=ui_state.geometry_block,
+            geometry_info_block=ui_state.geometry_info_block,
+            ecliptic_block=ui_state.ecliptic_block,
+            ecliptic_text_scale_pct=ui_state.ecliptic_text_scale_pct,
+            ecliptic_weight_pct=ui_state.ecliptic_weight_pct,
+            geometry_text_scale_pct=ui_state.geometry_text_scale_pct,
+            geometry_weight_pct=ui_state.geometry_weight_pct,
+            measurement_area_background=ui_state.measurement_area_background,
         )
 
     def panel_defaults(
@@ -103,6 +141,15 @@ class mapper_t:
             compass=self.panel_block_defaults(ui_state.compass_block),
             info=self.panel_block_defaults(ui_state.info_block),
             author_block=self.panel_block_defaults(ui_state.author_block),
+            geometry=self.panel_block_defaults(ui_state.geometry_block),
+            geometry_info=self.panel_block_defaults(ui_state.geometry_info_block),
+            ecliptic=self.panel_block_defaults(ui_state.ecliptic_block),
+            ecliptic_text_scale_pct=ui_state.ecliptic_text_scale_pct,
+            ecliptic_weight_pct=ui_state.ecliptic_weight_pct,
+            geometry_text_scale_pct=ui_state.geometry_text_scale_pct,
+            geometry_weight_pct=ui_state.geometry_weight_pct,
+            measurement_area_background=ui_state.measurement_area_background,
+            palette=scene_palette.normalize(getattr(ui_state, "palette", None)),
         )
 
     @staticmethod
@@ -115,6 +162,7 @@ class mapper_t:
             block_state.scale_pct,
             block_state.offset_x_px,
             block_state.offset_y_px,
+            block_state.background,
         )
 
     def state_from_widgets(
@@ -127,18 +175,13 @@ class mapper_t:
         resolved_text_scale_pct = self.normalize_scale_pct(widgets.text_scale_widget.value)
         resolved_compass_scale_pct = self.normalize_scale_pct(widgets.compass_scale_widget.value)
         resolved_compass_weight_pct = self.normalize_scale_pct(widgets.compass_weight_widget.value)
-        resolved_measurement_area_width_px = self.normalize_measurement_area_size(
-            widgets.measurement_area_width_widget.value
-        )
-        resolved_measurement_area_height_px = self.normalize_measurement_area_size(
-            widgets.measurement_area_height_widget.value
-        )
-        resolved_measurement_square_side_px = int(
-            min(resolved_measurement_area_width_px, resolved_measurement_area_height_px)
+        measurement_area = self.resolve_measurement_area_fields(
+            widgets.measurement_area_width_widget.value,
+            widgets.measurement_area_height_widget.value,
         )
         return panel_state.root_t(
             resolved_square_side_px,
-            resolved_measurement_square_side_px,
+            measurement_area.square_side_px,
             self.normalize_font_family(widgets.font_widget.value),
             self.normalize_visible(widgets.measurement_area_visible_widget.value),
             self.normalize_scale_pct(widgets.measurement_area_weight_widget.value),
@@ -165,9 +208,18 @@ class mapper_t:
             int(resolved_text_scale_pct),
             int(resolved_compass_scale_pct),
             int(resolved_compass_weight_pct),
-            int(resolved_measurement_area_width_px),
-            int(resolved_measurement_area_height_px),
+            measurement_area.width_px,
+            measurement_area.height_px,
             bool(getattr(current_state, "overlay_enabled", False)),
+            self.palette_from_widgets(widgets, current_state.palette),
+            self.block_state_from_widgets(getattr(widgets, "geometry_block_widgets", None), current_state.geometry_block),
+            self.normalize_scale_pct(getattr(getattr(widgets, "geometry_text_scale_widget", None), "value", current_state.geometry_text_scale_pct)),
+            self.normalize_scale_pct(getattr(getattr(widgets, "geometry_weight_widget", None), "value", current_state.geometry_weight_pct)),
+            self.block_state_from_widgets(getattr(widgets, "geometry_info_block_widgets", None), current_state.geometry_info_block),
+            self.block_state_from_widgets(getattr(widgets, "ecliptic_block_widgets", None), current_state.ecliptic_block),
+            self.normalize_scale_pct(getattr(getattr(widgets, "ecliptic_text_scale_widget", None), "value", current_state.ecliptic_text_scale_pct)),
+            self.normalize_scale_pct(getattr(getattr(widgets, "ecliptic_weight_widget", None), "value", current_state.ecliptic_weight_pct)),
+            bool(getattr(getattr(widgets, "measurement_area_background_widget", None), "value", current_state.measurement_area_background)),
         )
 
     @staticmethod
@@ -203,6 +255,12 @@ class mapper_t:
             widgets.author_widget.value = str(ui_state.processing_author)
         if widgets.show_display_line_widget.value != ui_state.show_display_line:
             widgets.show_display_line_widget.value = bool(ui_state.show_display_line)
+        mapper_t._set_widget_value_if_changed(getattr(widgets, "geometry_text_scale_widget", None), ui_state.geometry_text_scale_pct)
+        mapper_t._set_widget_value_if_changed(getattr(widgets, "geometry_weight_widget", None), ui_state.geometry_weight_pct)
+        mapper_t._set_widget_value_if_changed(getattr(widgets, "ecliptic_text_scale_widget", None), ui_state.ecliptic_text_scale_pct)
+        mapper_t._set_widget_value_if_changed(getattr(widgets, "ecliptic_weight_widget", None), ui_state.ecliptic_weight_pct)
+        mapper_t._set_widget_value_if_changed(getattr(widgets, "measurement_area_background_widget", None), ui_state.measurement_area_background)
+        mapper_t.apply_palette_to_widgets(widgets, ui_state.palette)
 
     def snapshot_from_widgets(
         self,
@@ -213,28 +271,22 @@ class mapper_t:
         square_side = self.normalize_square_side(
             getattr(widgets.square_side_widget, "value", ui_state.square_side_px),
         )
-        measurement_area_width = self.normalize_measurement_area_size(
-            getattr(
+        measurement_area = self.resolve_measurement_area_fields(
+            width=getattr(
                 widgets.measurement_area_width_widget,
                 "value",
                 getattr(ui_state, "measurement_area_width_px", None) or ui_state.measurement_square_side_px,
             ),
-        )
-        measurement_area_height = self.normalize_measurement_area_size(
-            getattr(
+            height=getattr(
                 widgets.measurement_area_height_widget,
                 "value",
                 getattr(ui_state, "measurement_area_height_px", None) or ui_state.measurement_square_side_px,
             ),
         )
-        resolved_measurement_area_width_px = int(measurement_area_width)
-        resolved_measurement_area_height_px = int(measurement_area_height)
         show_display_line_widget = getattr(widgets, "show_display_line_widget", None)
         return panel_state.layer_snapshot_t(
             square_side_px=int(square_side),
-            measurement_square_side_px=int(
-                min(resolved_measurement_area_width_px, resolved_measurement_area_height_px)
-            ),
+            measurement_square_side_px=measurement_area.square_side_px,
             font_family=str(self.normalize_font_family(getattr(widgets.font_widget, "value", ui_state.font_family))),
             measurement_area_visible=bool(
                 self.normalize_visible(
@@ -262,6 +314,13 @@ class mapper_t:
                 widgets.author_block_widgets,
                 ui_state.author_block,
             ),
+            geometry_info_block=self.block_state_from_widgets(getattr(widgets, "geometry_info_block_widgets", None), ui_state.geometry_info_block),
+            ecliptic_block=self.block_state_from_widgets(getattr(widgets, "ecliptic_block_widgets", None), ui_state.ecliptic_block),
+            ecliptic_text_scale_pct=self.normalize_scale_pct(getattr(getattr(widgets, "ecliptic_text_scale_widget", None), "value", ui_state.ecliptic_text_scale_pct)),
+            ecliptic_weight_pct=self.normalize_scale_pct(getattr(getattr(widgets, "ecliptic_weight_widget", None), "value", ui_state.ecliptic_weight_pct)),
+            geometry_block=self.block_state_from_widgets(
+                getattr(widgets, "geometry_block_widgets", None), ui_state.geometry_block,
+            ),
             target_name_override=str(target_name_override or ""),
             processing_author=str(getattr(widgets.author_widget, "value", ui_state.processing_author) or "").strip(),
             placement_bounds_yx=getattr(ui_state, "placement_bounds_yx", None),
@@ -284,9 +343,13 @@ class mapper_t:
                     getattr(widgets.compass_weight_widget, "value", getattr(ui_state, "compass_weight_pct", 100))
                 )
             ),
-            measurement_area_width_px=resolved_measurement_area_width_px,
-            measurement_area_height_px=resolved_measurement_area_height_px,
+            measurement_area_width_px=measurement_area.width_px,
+            measurement_area_height_px=measurement_area.height_px,
             overlay_enabled=bool(getattr(ui_state, "overlay_enabled", False)),
+            palette=self.palette_from_widgets(widgets, ui_state.palette),
+            geometry_text_scale_pct=self.normalize_scale_pct(getattr(getattr(widgets, "geometry_text_scale_widget", None), "value", ui_state.geometry_text_scale_pct)),
+            geometry_weight_pct=self.normalize_scale_pct(getattr(getattr(widgets, "geometry_weight_widget", None), "value", ui_state.geometry_weight_pct)),
+            measurement_area_background=bool(getattr(getattr(widgets, "measurement_area_background_widget", None), "value", ui_state.measurement_area_background)),
         )
 
     def restore_snapshot_to_widgets(
@@ -297,20 +360,28 @@ class mapper_t:
     ) -> panel_state.root_t:
         restored_square_side = int(self.normalize_square_side(state.square_side_px))
         self._set_widget_value_if_changed(widgets.square_side_widget, restored_square_side)
-        restored_measurement_area_width = int(
-            self.normalize_measurement_area_size(
+        measurement_area = self.resolve_measurement_area_fields(
+            width=(
                 getattr(state, "measurement_area_width_px", None)
                 or getattr(state, "measurement_square_side_px", fallback_ui_state.measurement_square_side_px)
-            )
-        )
-        restored_measurement_area_height = int(
-            self.normalize_measurement_area_size(
+            ),
+            height=(
                 getattr(state, "measurement_area_height_px", None)
                 or getattr(state, "measurement_square_side_px", fallback_ui_state.measurement_square_side_px)
-            )
+            ),
         )
-        self._set_widget_value_if_changed(widgets.measurement_area_width_widget, restored_measurement_area_width)
-        self._set_widget_value_if_changed(widgets.measurement_area_height_widget, restored_measurement_area_height)
+        measurement_area = self.resolve_measurement_area_fields(
+            width=self._clamp_int_to_widget_range(
+                widgets.measurement_area_width_widget,
+                measurement_area.width_px,
+            ),
+            height=self._clamp_int_to_widget_range(
+                widgets.measurement_area_height_widget,
+                measurement_area.height_px,
+            ),
+        )
+        self._set_widget_value_if_changed(widgets.measurement_area_width_widget, measurement_area.width_px)
+        self._set_widget_value_if_changed(widgets.measurement_area_height_widget, measurement_area.height_px)
         restored_measurement_area_visible = bool(
             self.normalize_visible(getattr(state, "measurement_area_visible", fallback_ui_state.measurement_area_visible))
         )
@@ -365,9 +436,22 @@ class mapper_t:
         show_display_line_widget = getattr(widgets, "show_display_line_widget", None)
         if show_display_line_widget is not None:
             self._set_widget_value_if_changed(show_display_line_widget, restored_show_display_line)
+        restored_palette = scene_palette.normalize(
+            getattr(state, "palette", getattr(fallback_ui_state, "palette", scene_palette.DEFAULT))
+        )
+        self.apply_palette_to_widgets(widgets, restored_palette)
+        self._set_widget_value_if_changed(getattr(widgets, "measurement_area_background_widget", None), state.measurement_area_background)
+        restored_ecliptic_text_scale = self.normalize_scale_pct(state.ecliptic_text_scale_pct)
+        restored_ecliptic_weight = self.normalize_scale_pct(state.ecliptic_weight_pct)
+        self._set_widget_value_if_changed(getattr(widgets, "ecliptic_text_scale_widget", None), restored_ecliptic_text_scale)
+        self._set_widget_value_if_changed(getattr(widgets, "ecliptic_weight_widget", None), restored_ecliptic_weight)
+        restored_geometry_text_scale = self.normalize_scale_pct(state.geometry_text_scale_pct)
+        restored_geometry_weight = self.normalize_scale_pct(state.geometry_weight_pct)
+        self._set_widget_value_if_changed(getattr(widgets, "geometry_text_scale_widget", None), restored_geometry_text_scale)
+        self._set_widget_value_if_changed(getattr(widgets, "geometry_weight_widget", None), restored_geometry_weight)
         return panel_state.root_t(
             restored_square_side,
-            int(min(restored_measurement_area_width, restored_measurement_area_height)),
+            measurement_area.square_side_px,
             restored_font_family,
             restored_measurement_area_visible,
             restored_measurement_area_weight,
@@ -382,9 +466,18 @@ class mapper_t:
             restored_text_scale,
             restored_compass_scale,
             restored_compass_weight,
-            restored_measurement_area_width,
-            restored_measurement_area_height,
+            measurement_area.width_px,
+            measurement_area.height_px,
             bool(getattr(state, "overlay_enabled", False)),
+            restored_palette,
+            self.restore_block_state_to_widgets(getattr(widgets, "geometry_block_widgets", None), state.geometry_block),
+            restored_geometry_text_scale,
+            restored_geometry_weight,
+            self.restore_block_state_to_widgets(getattr(widgets, "geometry_info_block_widgets", None), state.geometry_info_block),
+            self.restore_block_state_to_widgets(getattr(widgets, "ecliptic_block_widgets", None), state.ecliptic_block),
+            restored_ecliptic_text_scale,
+            restored_ecliptic_weight,
+            state.measurement_area_background,
         )
 
     def normalize_square_side(self, value: Any) -> int:
@@ -413,6 +506,19 @@ class mapper_t:
         if self.MEASUREMENT_AREA_SIZE_STEP > 1:
             parsed = int(round(parsed / self.MEASUREMENT_AREA_SIZE_STEP)) * self.MEASUREMENT_AREA_SIZE_STEP
         return int(parsed)
+
+    def resolve_measurement_area_fields(
+        self,
+        width: Any,
+        height: Any,
+    ) -> measurement_area_fields_t:
+        resolved_width_px = int(self.normalize_measurement_area_size(width))
+        resolved_height_px = int(self.normalize_measurement_area_size(height))
+        return measurement_area_fields_t(
+            width_px=resolved_width_px,
+            height_px=resolved_height_px,
+            square_side_px=int(min(resolved_width_px, resolved_height_px)),
+        )
 
     @staticmethod
     def normalize_processing_author(value: Any) -> str:
@@ -470,12 +576,23 @@ class mapper_t:
             scale_pct=int(self.normalize_scale_pct(restored.scale_pct)),
             offset_x_px=int(self.normalize_offset_px(restored.offset_x_px)),
             offset_y_px=int(self.normalize_offset_px(restored.offset_y_px)),
+            background=bool(restored.background),
         )
 
     def normalize_state(self, state: panel_state.root_t) -> panel_state.root_t:
+        measurement_area = self.resolve_measurement_area_fields(
+            width=(
+                getattr(state, "measurement_area_width_px", None)
+                or getattr(state, "measurement_square_side_px", self.MEASUREMENT_SQUARE_SIDE_DEFAULT)
+            ),
+            height=(
+                getattr(state, "measurement_area_height_px", None)
+                or getattr(state, "measurement_square_side_px", self.MEASUREMENT_SQUARE_SIDE_DEFAULT)
+            ),
+        )
         return panel_state.root_t(
             square_side_px=int(self.normalize_square_side(state.square_side_px)),
-            measurement_square_side_px=int(self.normalize_square_side(state.measurement_square_side_px)),
+            measurement_square_side_px=measurement_area.square_side_px,
             font_family=self.normalize_font_family(state.font_family),
             measurement_area_visible=bool(self.normalize_visible(state.measurement_area_visible)),
             measurement_area_weight_pct=int(
@@ -495,6 +612,14 @@ class mapper_t:
                 state.info_block,
                 self.BLOCK_DEFAULT_ANCHORS["info_block"],
             ),
+            geometry_block=self.normalize_block_state(state.geometry_block, self.BLOCK_DEFAULT_ANCHORS["geometry_block"]),
+            geometry_info_block=self.normalize_block_state(state.geometry_info_block, "bottom_right"),
+            ecliptic_block=self.normalize_block_state(state.ecliptic_block, "top_right"),
+            ecliptic_text_scale_pct=self.normalize_scale_pct(state.ecliptic_text_scale_pct),
+            ecliptic_weight_pct=self.normalize_scale_pct(state.ecliptic_weight_pct),
+            geometry_text_scale_pct=self.normalize_scale_pct(state.geometry_text_scale_pct),
+            geometry_weight_pct=self.normalize_scale_pct(state.geometry_weight_pct),
+            measurement_area_background=bool(state.measurement_area_background),
             author_block=self.normalize_block_state(
                 state.author_block,
                 self.BLOCK_DEFAULT_ANCHORS["author_block"],
@@ -512,20 +637,49 @@ class mapper_t:
             compass_weight_pct=int(
                 self.normalize_scale_pct(getattr(state, "compass_weight_pct", self.COMPASS_WEIGHT_DEFAULT))
             ),
-            measurement_area_width_px=int(
-                self.normalize_measurement_area_size(
-                    getattr(state, "measurement_area_width_px", None)
-                    or getattr(state, "measurement_square_side_px", self.MEASUREMENT_SQUARE_SIDE_DEFAULT)
-                )
-            ),
-            measurement_area_height_px=int(
-                self.normalize_measurement_area_size(
-                    getattr(state, "measurement_area_height_px", None)
-                    or getattr(state, "measurement_square_side_px", self.MEASUREMENT_SQUARE_SIDE_DEFAULT)
-                )
-            ),
+            measurement_area_width_px=measurement_area.width_px,
+            measurement_area_height_px=measurement_area.height_px,
             overlay_enabled=bool(getattr(state, "overlay_enabled", False)),
+            palette=scene_palette.normalize(getattr(state, "palette", None)),
         )
+
+    @staticmethod
+    def palette_from_widgets(widgets, fallback: scene_palette.palette_t) -> scene_palette.palette_t:
+        color_widgets = getattr(widgets, "color_widgets", None)
+        if color_widgets is None:
+            return scene_palette.normalize(fallback)
+        return scene_palette.normalize(scene_palette.palette_t(
+            measurement_area=getattr(color_widgets.measurement_area, "value", fallback.measurement_area),
+            measurement_labels=getattr(color_widgets.measurement_labels, "value", fallback.measurement_labels),
+            compass_axes=getattr(color_widgets.compass_axes, "value", fallback.compass_axes),
+            sun_direction=getattr(color_widgets.sun_direction, "value", fallback.sun_direction),
+            info=getattr(color_widgets.info, "value", fallback.info),
+            geometry_coma=getattr(getattr(color_widgets, "geometry_coma", None), "value", fallback.geometry_coma),
+            geometry_orbit=getattr(getattr(color_widgets, "geometry_orbit", None), "value", fallback.geometry_orbit),
+            geometry_sun=getattr(getattr(color_widgets, "geometry_sun", None), "value", fallback.geometry_sun),
+            geometry_text=getattr(getattr(color_widgets, "geometry_text", None), "value", fallback.geometry_text),
+            author=getattr(color_widgets.author, "value", fallback.author),
+        ))
+
+    @staticmethod
+    def apply_palette_to_widgets(widgets, palette: scene_palette.palette_t) -> None:
+        color_widgets = getattr(widgets, "color_widgets", None)
+        if color_widgets is None:
+            return
+        normalized = scene_palette.normalize(palette)
+        for widget, value in (
+            (color_widgets.measurement_area, normalized.measurement_area),
+            (color_widgets.measurement_labels, normalized.measurement_labels),
+            (color_widgets.compass_axes, normalized.compass_axes),
+            (color_widgets.sun_direction, normalized.sun_direction),
+            (color_widgets.info, normalized.info),
+            (getattr(color_widgets, "geometry_coma", None), normalized.geometry_coma),
+            (getattr(color_widgets, "geometry_orbit", None), normalized.geometry_orbit),
+            (getattr(color_widgets, "geometry_sun", None), normalized.geometry_sun),
+            (getattr(color_widgets, "geometry_text", None), normalized.geometry_text),
+            (color_widgets.author, normalized.author),
+        ):
+            mapper_t._set_widget_value_if_changed(widget, value)
 
     def block_state_from_widgets(
         self,
@@ -533,11 +687,14 @@ class mapper_t:
         fallback: panel_state.block_t,
     ) -> panel_state.block_t:
         fallback_state = fallback if isinstance(fallback, panel_state.block_t) else panel_state.block_t()
+        if block_widgets is None:
+            return fallback_state
         visible_widget = block_widgets.visible_widget
         anchor_widget = block_widgets.anchor_widget
         offset_x_widget = block_widgets.offset_x_widget
         offset_y_widget = block_widgets.offset_y_widget
         return panel_state.block_t(
+            background=bool(getattr(getattr(block_widgets, "background_widget", None), "value", fallback_state.background)),
             visible=bool(self.normalize_visible(getattr(visible_widget, "value", fallback_state.visible))),
             anchor=str(self.normalize_anchor(getattr(anchor_widget, "value", fallback_state.anchor))),
             scale_pct=int(
@@ -567,6 +724,7 @@ class mapper_t:
             ),
             offset_x_px=0,
             offset_y_px=0,
+            background=fallback_state.background,
         )
 
     def restore_block_state_to_widgets(
@@ -574,6 +732,8 @@ class mapper_t:
         block_widgets,
         state,
     ) -> panel_state.block_t:
+        if block_widgets is None:
+            return state
         visible_widget = block_widgets.visible_widget
         anchor_widget = block_widgets.anchor_widget
         offset_x_widget = block_widgets.offset_x_widget
@@ -585,7 +745,9 @@ class mapper_t:
             scale_pct=int(self.normalize_scale_pct(getattr(restored, "scale_pct", 100))),
             offset_x_px=int(self.normalize_offset_px(getattr(restored, "offset_x_px", 0))),
             offset_y_px=int(self.normalize_offset_px(getattr(restored, "offset_y_px", 0))),
+            background=bool(restored.background),
         )
+        self._set_widget_value_if_changed(getattr(block_widgets, "background_widget", None), normalized.background)
         self._set_widget_value_if_changed(visible_widget, normalized.visible)
         self._set_widget_value_if_changed(anchor_widget, normalized.anchor)
         scale_widget = getattr(block_widgets, "scale_widget", None)
@@ -607,8 +769,36 @@ class mapper_t:
 
     @staticmethod
     def _set_widget_value_if_changed(widget, value) -> None:
+        if widget is None:
+            return
         if getattr(widget, "value", None) != value:
             widget.value = value
+
+    @classmethod
+    def _clamp_int_to_widget_range(cls, widget, value: int) -> int:
+        resolved = int(value)
+        minimum = cls._widget_int_bound(widget, "min", "min_value")
+        if minimum is not None:
+            resolved = max(resolved, minimum)
+        maximum = cls._widget_int_bound(widget, "max", "max_value")
+        if maximum is not None:
+            resolved = min(resolved, maximum)
+        return int(resolved)
+
+    @staticmethod
+    def _widget_int_bound(widget, *names: str) -> int | None:
+        for name in names:
+            try:
+                raw = getattr(widget, name)
+            except Exception:
+                continue
+            if raw is None:
+                continue
+            try:
+                return int(round(float(raw)))
+            except Exception:
+                continue
+        return None
 
     @staticmethod
     def _coerce_int(value: Any) -> int:

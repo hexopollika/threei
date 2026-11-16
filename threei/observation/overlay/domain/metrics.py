@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable, cast
 import astropy.units as u
 from astropy.coordinates import SkyCoord
 
-from threei.ui.common.provenance import (
+from threei.provenance import (
     format_display_summary,
     format_layer_controls_display_summary,
     format_methods_summary,

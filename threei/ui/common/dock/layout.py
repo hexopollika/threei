@@ -38,6 +38,42 @@ def resize_docks_by_ratio(
     return True
 
 
+def place_dock_before(
+    qt_window,
+    dock,
+    *,
+    reference_object_names: tuple[str, ...],
+    orientation: str = "vertical",
+) -> bool:
+    """Place a dock above/left of an ordered chain of named Qt docks."""
+
+    if qt_window is None or dock is None or not reference_object_names:
+        return False
+    first_reference = _dock_for_object_name(qt_window, reference_object_names[0])
+    if first_reference is None or first_reference is dock:
+        return False
+    reference_docks = [first_reference]
+    for object_name in reference_object_names[1:]:
+        reference_dock = _dock_for_object_name(qt_window, object_name)
+        if reference_dock is None or reference_dock is dock:
+            continue
+        if reference_dock not in reference_docks:
+            reference_docks.append(reference_dock)
+    qt_orientation = _qt_orientation(orientation)
+    if qt_orientation is None:
+        return False
+    split_dock = getattr(qt_window, "splitDockWidget", None)
+    if not callable(split_dock):
+        return False
+    ordered_docks = (dock, *reference_docks)
+    for first_dock, second_dock in zip(ordered_docks, ordered_docks[1:], strict=False):
+        try:
+            split_dock(first_dock, second_dock, qt_orientation)
+        except Exception:
+            return False
+    return True
+
+
 def rebalance_visible_docks_by_content(
     qt_window,
     area: str | None = None,
@@ -514,6 +550,30 @@ def _layout_participating_dock_stacks(qt_window, area: str | None):
     return tuple(stacks)
 
 
+def _dock_for_object_name(qt_window, object_name: str):
+    if qt_window is None:
+        return None
+    try:
+        from qtpy.QtWidgets import QDockWidget
+    except Exception:
+        return None
+    try:
+        docks = list(qt_window.findChildren(QDockWidget))
+    except Exception:
+        docks = []
+    for dock in docks:
+        name_getter = getattr(dock, "objectName", None)
+        if not callable(name_getter):
+            continue
+        try:
+            candidate_name = str(name_getter() or "")
+        except Exception:
+            candidate_name = ""
+        if candidate_name == str(object_name):
+            return dock
+    return None
+
+
 def _layout_participating_docks(qt_window, area: str | None):
     if qt_window is None:
         return ()
@@ -656,6 +716,7 @@ __all__ = [
     "content_pressure_split_sizes",
     "dock_split_sizes_for_content",
     "dock_pressure_split_sizes",
+    "place_dock_before",
     "rebalance_visible_docks_by_content",
     "resize_docks_by_ratio",
 ]

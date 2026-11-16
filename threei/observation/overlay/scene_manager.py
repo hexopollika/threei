@@ -8,7 +8,6 @@ from typing import Callable, Optional
 from astropy.coordinates import EarthLocation
 from astropy.time import Time
 from astropy.wcs import WCS
-import numpy as np
 
 from threei.observation.overlay.domain.compass import (
     compass_group_build_request_t,
@@ -40,8 +39,11 @@ from threei.observation.overlay.scene.layout_geometry import (
 from threei.observation.overlay.scene.scene_ops import (
     observation_scene_ops_t,
 )
+from threei.observation.overlay.scene.scene_colorizer import observation_scene_colorizer_t
+from threei.observation.overlay.scene.palette import palette_t
 from threei.observation.overlay.scene.text_layout import observation_text_block_layout_t
-from threei.observation.overlay.visual.text_style import normalized_text_base_size_px
+from threei.observation.overlay.visual.hud_text_metrics import observation_hud_text_metrics_t
+from threei.observation.overlay.scene.block_bounds import bounds_t
 from threei.observation.overlay.visual.vispy_text_policy import (
     DEFAULT_OBSERVATION_VISPY_TEXT_POLICY,
     observation_vispy_text_policy_t,
@@ -79,6 +81,9 @@ class observation_scene_manager_t:
     MEASUREMENT_BORDER_COMPONENT = COMPONENT_IDS.measurement_border
     MEASUREMENT_SIZE_LABEL_COMPONENT = COMPONENT_IDS.measurement_size_label
     MEASUREMENT_PROCESSING_LABEL_COMPONENT = COMPONENT_IDS.measurement_processing_label
+    ECLIPTIC_COMPONENTS = COMPONENT_IDS.ecliptic_components
+    GEOMETRY_COMPONENTS = COMPONENT_IDS.geometry_components
+    GEOMETRY_INFO_COMPONENTS = COMPONENT_IDS.geometry_info_components
     SUN_COMPASS_COMPONENTS = COMPONENT_IDS.compass_components
     INFO_COMPONENTS = COMPONENT_IDS.info_components
     MEASUREMENT_COMPONENTS = COMPONENT_IDS.measurement_components
@@ -87,20 +92,24 @@ class observation_scene_manager_t:
     SUN_LABEL_TEXT = STYLE.direction_label_text
     TRANSPARENT_FACE = STYLE.transparent_face
 
-    def __init__ (self, *, font_family_resolver: Optional[Callable[[], str]] = None):
+    def __init__ (self, *, font_family_resolver: Optional[Callable[[], str]] = None,
+                  text_dpi_resolver: Callable[[], float] | None = None):
         self._font_family_resolver = (
             font_family_resolver
             if callable (font_family_resolver)
             else (lambda: "Michroma")
         )
+        self._hud_text_metrics = observation_hud_text_metrics_t (
+            text_dpi_resolver=text_dpi_resolver,
+            font_family_resolver = self._font_family_resolver,
+            text_policy = self.VISPY_TEXT_POLICY,
+            text_height_guard = self.HUD_TEXT_HEIGHT_GUARD,
+            text_width_guard = self.HUD_TEXT_WIDTH_GUARD,
+            processing_text_scale = observation_measurement_overlay_component_t.PROCESSING_TEXT_SCALE,
+        )
         self._text_layout = observation_text_block_layout_t (
             font_family_resolver = self._font_family_resolver,
-            text_height_resolver = self._vispy_text_height_px,
-        )
-        self._hud_text_layout = observation_text_block_layout_t (
-            font_family_resolver = self._font_family_resolver,
-            bold = True,
-            text_height_resolver = self._vispy_text_height_px,
+            text_height_resolver = self._hud_text_metrics.vispy_text_height_px,
         )
         self._scene_store = observation_scene_store_t (
             style = self.STYLE,
@@ -163,6 +172,17 @@ class observation_scene_manager_t:
             append_scene = self._append_scene,
             drop_indices = self._drop_indices_forward,
         )
+        self._scene_colorizer = observation_scene_colorizer_t(
+            component_ids=self.COMPONENT_IDS,
+            default_style=self.STYLE,
+        )
+
+    def apply_palette(
+        self,
+        scene: scene_model.scene_t,
+        palette: palette_t,
+    ) -> scene_model.scene_t:
+        return self._scene_colorizer.apply(scene, palette)
     def build_observation_layout (
         self,
         center_yx: Optional[tuple [float, float]],
@@ -173,20 +193,6 @@ class observation_scene_manager_t:
             center_yx,
             image_shape,
             square_side_px,
-        )
-
-    def build_observation_layout_rect (
-        self,
-        center_yx: Optional[tuple [float, float]],
-        image_shape: tuple [int, ...],
-        *,
-        height_px: float,
-        width_px: float,
-    ) -> scene_model.layout_t:
-        return self._layout_geometry.build_observation_layout_rect (
-            center_yx,
-            image_shape,
-            (float (height_px), float (width_px)),
         )
 
     def compass_anchor_yx (self, layout: scene_model.layout_t) -> tuple [float, float]:
@@ -303,19 +309,14 @@ class observation_scene_manager_t:
         text_scale: float = 1.0,
         preserve_vertical_whitespace: bool = False,
     ) -> tuple [float, float]:
-        raw_text = str (text or "")
-        if not bool (preserve_vertical_whitespace):
-            raw_text = raw_text.strip ()
-        scale = self._finite_positive (text_scale, fallback = 1.0)
-        width_px, height_px = self._hud_text_layout.estimate_block_size_px (
-            raw_text,
-            text_scale = scale,
+        return self._hud_text_metrics.estimate_text_block_size_yx_px (
+            text,
+            text_scale = text_scale,
             preserve_vertical_whitespace = bool (preserve_vertical_whitespace),
         )
-        return self._guarded_hud_text_size_yx_px (
-            float (height_px),
-            float (width_px),
-        )
+
+    def background_text_bounds(self, item: scene_model.text_item_t, global_scale: float) -> bounds_t:
+        return self._hud_text_metrics.background_text_bounds(item, global_scale)
 
     def estimate_measurement_text_hud_size_yx_px (
         self,
@@ -324,48 +325,10 @@ class observation_scene_manager_t:
         processing_text: str = "",
         text_scale: float = 1.0,
     ) -> tuple [float, float]:
-        scale = self._finite_positive (text_scale, fallback = 1.0)
-        raw_size_text = str (size_text or "").strip ()
-        raw_processing_text = str (processing_text or "").strip ()
-        processing_scale = float (scale) * float (observation_measurement_overlay_component_t.PROCESSING_TEXT_SCALE)
-        size_width_px, size_height_px = self._hud_text_layout.estimate_block_size_px (
-            raw_size_text,
-            text_scale = scale,
-        )
-        processing_width_px, processing_height_px = self._hud_text_layout.estimate_block_size_px (
-            raw_processing_text,
-            text_scale = processing_scale,
-        )
-        scaled_size_width = float (size_width_px)
-        scaled_size_height = float (size_height_px) if raw_size_text else 0.0
-        scaled_processing_width = float (processing_width_px)
-        scaled_processing_height = float (processing_height_px) if raw_processing_text else 0.0
-        return self._guarded_hud_text_size_yx_px (
-            float (scaled_size_height + scaled_processing_height),
-            float (max (scaled_size_width, scaled_processing_width)),
-        )
-
-    def _guarded_hud_text_size_yx_px (
-        self,
-        height_px: float,
-        width_px: float,
-    ) -> tuple [float, float]:
-        guarded_height = self._finite_positive (height_px, fallback = 1.0) * float (self.HUD_TEXT_HEIGHT_GUARD)
-        guarded_width = self._finite_positive (width_px, fallback = 1.0) * float (self.HUD_TEXT_WIDTH_GUARD)
-        return float (guarded_height), float (guarded_width)
-
-    def _vispy_text_height_px (
-        self,
-        text: str,
-        text_scale: float,
-        preserve_vertical_whitespace: bool,
-    ) -> float:
-        return self.VISPY_TEXT_POLICY.text_height_px (
-            str (text or ""),
-            font_family = self.current_text_font_family (),
-            text_scale = float (text_scale),
-            preserve_vertical_whitespace = bool (preserve_vertical_whitespace),
-            base_size_px = float (observation_text_block_layout_t.FONT_SIZE_PX),
+        return self._hud_text_metrics.estimate_measurement_text_hud_size_yx_px (
+            size_text = size_text,
+            processing_text = processing_text,
+            text_scale = text_scale,
         )
 
     def info_hud_origin_yx (
@@ -426,20 +389,6 @@ class observation_scene_manager_t:
             measurement_texts.size_text,
             measurement_texts.processing_text,
         )
-
-    @staticmethod
-    def _finite_positive (
-        value,
-        *,
-        fallback: float,
-    ) -> float:
-        try:
-            resolved = float (value)
-        except Exception:
-            return float (fallback)
-        if not np.isfinite (resolved) or resolved <= 0.0:
-            return float (fallback)
-        return float (resolved)
 
     def build_layout_border_component (
         self,
@@ -550,16 +499,10 @@ class observation_scene_manager_t:
         return self._scene_store.append_scene (base, addon)
 
     def current_text_font_family (self) -> str:
-        family = str (self._font_family_resolver () or "Michroma")
-        if family:
-            return family
-        return "Michroma"
+        return self._hud_text_metrics.current_text_font_family ()
 
     def normalized_text_base_size_px (self, text_scale: float = 1.0) -> float:
-        return normalized_text_base_size_px (
-            self.current_text_font_family (),
-            base_size_px = float (observation_text_block_layout_t.FONT_SIZE_PX) * float (text_scale),
-        )
+        return self._hud_text_metrics.normalized_text_base_size_px (text_scale)
 
     def _info_inner_rect (self, layout: scene_model.layout_t) -> tuple [float, float, float, float]:
         return self._info_overlay_component._info_inner_rect (layout)

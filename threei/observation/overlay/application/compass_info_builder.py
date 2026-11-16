@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Callable
+from threei.observation.overlay.application.geometry_builder import build_geometry_scenes, build_geometry_info_scene
 
 from threei.observation.overlay.application.build_contracts import (
     _compass_info_result_t,
@@ -20,10 +21,12 @@ class observation_compass_info_builder_t:
         self,
         *,
         status_messages,
+        measure_text: Callable[..., tuple[float, float]] | None = None,
         build_compass_result: Callable[[compass_request_t], _compass_result_t],
         build_info_result: Callable[[info_request_t], _info_result_t],
         compass_info_layer_apply_specs: Callable[[compass_info_apply_request_t], tuple],
     ) -> None:
+        self._measure_text = measure_text
         self._status_messages = status_messages
         self._build_compass_result = build_compass_result
         self._build_info_result = build_info_result
@@ -63,11 +66,16 @@ class observation_compass_info_builder_t:
                 resolved_error,
             )
 
+        geometry_scenes = build_geometry_scenes(prepared, compass_result.geometry if compass_result is not None else None, self._measure_text)
         compass_info_apply_request = compass_info_apply_request_t(
             prepared.update_ctx,
             prepared.render_settings,
             compass_result.scene,
             info_result.scene,
+            geometry_scenes.front,
+            build_geometry_info_scene(prepared, compass_result.geometry if compass_result is not None else None,
+                compass_result.geometry_reason if compass_result is not None else "Waiting for ephemeris", self._measure_text),
+            geometry_scenes.side,
         )
         layer_specs = self._compass_info_layer_apply_specs(compass_info_apply_request)
         return _compass_info_result_t (

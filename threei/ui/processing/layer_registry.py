@@ -115,6 +115,16 @@ class processing_layer_registry_t:
         node = layer.metadata.get (self.METADATA_NODE_KEY)
         return node if self.is_valid_layer_node_ref (layer, node) else None
 
+    def resolve_base_layer (self, layer):
+        node = self.layer_node_ref (layer)
+        base_layer = getattr (node, "base_layer", None)
+        if (
+            isinstance (base_layer, napari.layers.Image)
+            and base_layer in self._viewer.layers
+        ):
+            return base_layer
+        return layer
+
     def set_layer_node_ref (self, layer, node) -> None:
         layer_adapter = image_layer_adapter_t (layer)
         if not layer_adapter.is_valid:

@@ -9,8 +9,12 @@ dependencies:
   - qtpy
   - numpy
   - scipy
+  - pyamg>=5.3,<6
+  - threadpoolctl
   - scikit-image
+  - pywavelets
   - astropy
+  - astroquery
   - photutils
   - opencv
   - numba

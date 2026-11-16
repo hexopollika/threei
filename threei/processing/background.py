@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 import numpy as np
+from threei.processing.dtypes import as_scientific_float_array
 from astropy.stats import SigmaClip
 from photutils.background import Background2D, MedianBackground
 
@@ -53,16 +54,18 @@ def _safe_exclude_percentile (exclude_percentile):
     return max (0.0, min (95.0, value))
 
 
-def _fallback_subtract_median (image):
+def _fallback_subtract_median (image, mask = None):
     finite = np.isfinite (image)
-    if not np.any (finite):
-        return np.zeros_like (image, dtype = np.float64)
-    return image - float (np.median (image [finite]))
+    samples = finite if mask is None else finite & ~mask
+    if not np.any (samples):
+        raise ValueError("Background cannot be estimated: no finite unmasked samples")
+    result = image - float (np.median (image [samples]))
+    return np.where(finite, result, np.nan)
 
 
-def _fallback_result (image, reason):
+def _fallback_result (image, reason, mask = None):
     return background_subtraction_result_t (
-        image = _fallback_subtract_median (image),
+        image = _fallback_subtract_median (image, mask),
         method = "median",
         fallback_reason = str (reason),
     )
@@ -77,16 +80,22 @@ def subtract_background_with_diagnostics (
     maxiters = 5,
     exclude_percentile = 10,
 ):
-    img = np.asarray (image)
+    img = as_scientific_float_array (image)
     if img.ndim != 2:
         return _fallback_result (img, "image must be 2D for Background2D")
 
     if mask is not None:
         resolved_mask = np.asarray (mask, dtype = bool)
         if resolved_mask.shape != img.shape:
-            return _fallback_result (img, "mask shape does not match image shape")
+            raise ValueError("mask shape does not match image shape")
     else:
         resolved_mask = None
+
+    samples = np.isfinite(img)
+    if resolved_mask is not None:
+        samples &= ~resolved_mask
+    if not np.any(samples):
+        raise ValueError("Background cannot be estimated: no finite unmasked samples")
 
     safe_box_size = _fit_box_size_to_image (box_size, img.shape)
     safe_filter_size = _odd_positive_int_pair (filter_size)
@@ -103,10 +112,10 @@ def subtract_background_with_diagnostics (
             exclude_percentile = safe_exclude_percentile,
         )
     except Exception as exc:
-        return _fallback_result (img, f"{type (exc).__name__}: {exc}")
+        return _fallback_result (img, f"{type (exc).__name__}: {exc}", resolved_mask)
 
     return background_subtraction_result_t (
-        image = img - bkg.background,
+        image = np.where(np.isfinite(img), img - bkg.background, np.nan),
         method = "background2d",
         fallback_reason = None,
     )

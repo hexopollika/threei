@@ -12,6 +12,14 @@ import numpy as np
 
 from threei.processing import SRParams, build_weight_from_err_dq
 from threei.processing.compute_manager import compute_manager_t
+from threei.processing.sr_psf_runtime import store_t as psf_store_t
+from threei.processing.frame_data import frame_metadata_t
+from threei.analysis.astrometry import epoch_t
+from threei.ui.fits_loading.observation_epoch import from_headers
+from threei.source_geometry import geometry_t, from_payload
+from threei.ui.fits_loading.scientific_metadata import metadata_from_fits
+from threei.ui.fits_loading.differential_rates import from_header as differential_rates
+from threei.processing.psf_motion import rates_t
 from threei.ui.layers import image_layer_adapter_t
 from threei.ui.common.node_models import super_resolution_node_t
 
@@ -72,6 +80,10 @@ class _sr_cached_frame_data_t:
     err: np.ndarray | None
     dq: np.ndarray | None
     wcs: object
+    metadata: frame_metadata_t
+    source_geometry: geometry_t | None = None
+    observation_epoch: epoch_t | None = None
+    differential_rates: rates_t | None = None
 
 
 class sr_task_data_cache_t:
@@ -82,6 +94,7 @@ class sr_task_data_cache_t:
         self._frame_cache: OrderedDict [tuple [str, int, str, float], _sr_cached_frame_data_t] = OrderedDict ()
         self._weight_cache: OrderedDict [tuple, np.ndarray | None] = OrderedDict ()
         self._lock = Lock ()
+        self.psf_preparation = psf_store_t()
 
     @staticmethod
     def _freeze_array (array, dtype = None):
@@ -179,12 +192,24 @@ class sr_task_data_cache_t:
         resolved_sci = self._freeze_array (arrays.get ("SCI"), np.float64)
         resolved_err = self._freeze_array (arrays.get ("ERR"), np.float64)
         resolved_dq = self._freeze_array (arrays.get ("DQ"))
+        metadata = metadata_from_fits(
+            getattr(ctx, "primary_header", None) or {},
+            (getattr(ctx, "headers", None) or {}).get("SCI") or {},
+            science_preparation=getattr(ctx, "science_preparation", "unknown"),
+            preparation_notes=tuple(getattr(ctx, "science_preparation_notes", ())),
+            calibration=getattr(ctx, "calibration", None),
+        )
         cached = _sr_cached_frame_data_t (
             file_stamp,
             resolved_sci,
             resolved_err,
             resolved_dq,
             ctx.wcs,
+            metadata,
+            from_payload(getattr(ctx, "source_geometry", None)),
+            from_headers(getattr(ctx, "primary_header", None) or {},
+                         (getattr(ctx, "headers", None) or {}).get("SCI") or {}),
+            differential_rates(getattr(ctx, 'primary_header', None) or {}),
         )
 
         with self._lock:
@@ -195,6 +220,7 @@ class sr_task_data_cache_t:
                 self.FRAME_CACHE_LIMIT,
             )
             self._drop_weight_cache_for_frame_locked (frame_key)
+            self.psf_preparation.clear()
 
         return frame_key, cached
 
@@ -250,6 +276,7 @@ class sr_task_data_cache_t:
         with self._lock:
             self._frame_cache.clear ()
             self._weight_cache.clear ()
+            self.psf_preparation.clear()
 
     def dispose (self):
         self.clear ()

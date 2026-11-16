@@ -335,7 +335,17 @@ class horizons_ephemeris_provider_t (target_ephemeris_provider_t):
                 reason = f"{session.query_target_name}|{str (self.ID_TYPE)}:empty",
                 timings_ms = tuple (timings_ms),
             )
+        geometry = observer_sample.get("geometry")
+        geometry_reason = str(observer_sample.get("geometry_reason", "") or "")
+        if geometry is not None and session.used_observer_query_config.is_geocentric():
+            geometry_reason = "Geocentric approximation"
+        if (session.used_observer_query_config.is_geocentric()
+                and not session.observer_query_plan.primary_query_config.is_geocentric()):
+            geometry = None
+            geometry_reason = "Telescope ephemeris unavailable (observer fallback)"
         return target_ephemeris_result_t.success (
+            geometry = geometry,
+            geometry_reason = geometry_reason,
             source = "jpl_horizons",
             target_distance_au = delta_au,
             target_heliocentric_distance_au = rh_au,
@@ -367,6 +377,7 @@ class horizons_ephemeris_provider_t (target_ephemeris_provider_t):
                     observer_location = attempt.observer_location,
                     observer_location_id = str (attempt.observer_location_id),
                     id_type = self.ID_TYPE,
+                    **({"include_geometry": True} if request.include_geometry else {}),
                 )
                 attempt_elapsed_ms = _elapsed_ms (attempt_started_at)
                 timings_ms.extend (self._prefixed_timings (

@@ -2,8 +2,10 @@
 # Licensed under the MIT License
 from __future__ import annotations
 
+from threei.ui.common.operation_manager import job_t, submit, operation_manager_t
+
 from dataclasses import dataclass
-from time import perf_counter
+from time import perf_counter, sleep
 from typing import Callable, Protocol
 
 from threei.observation.overlay.debug import observation_debug_reporter_t
@@ -53,7 +55,9 @@ class observation_build_actions_controller_t:
         ensure_build_flow: Callable[[], _build_flow_like_t | None],
         compute_manager: compute_manager_t | None = None,
         debug_reporter: observation_debug_reporter_t | None = None,
+        viewer=None,
     ):
+        self._viewer = viewer
         self._status_widget = status_widget
         self._status_messages = status_messages
         self._is_disposed = is_disposed if callable (is_disposed) else (lambda: False)
@@ -94,6 +98,29 @@ class observation_build_actions_controller_t:
             self._compute_manager.shutdown (wait = False)
         except Exception:
             pass
+
+    def settle_restoration(self, checkpoint: Callable[[str], None] | None) -> None:
+        from qtpy.QtCore import QEventLoop
+        from qtpy.QtWidgets import QApplication
+
+        operations = operation_manager_t.get(self._viewer)
+        while True:
+            if checkpoint is not None:
+                checkpoint("Preparing Observation…")
+            else:
+                QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+            if not self._compute_manager.has_unsettled_work and not (
+                operations is not None and operations.has_unsettled_work
+            ):
+                return
+            sleep(0.01)
+
+    def cancel_restoration(self) -> None:
+        operations = operation_manager_t.get(self._viewer)
+        if operations is not None:
+            operations.cancel_for(self._compute_manager)
+        # Drain callbacks before archive rollback can delete source assets.
+        self.settle_restoration(None)
 
     def require_active_image_layer (self) -> image_layer_adapter_t | None:
         layer_adapter = self._active_image_adapter ()
@@ -174,6 +201,8 @@ class observation_build_actions_controller_t:
         build_flow = self._build_flow ()
         if build_flow is None:
             return
+        if self._rebuild_local_if_uncached(build_flow, layer_adapter, update_status):
+            return
         build_flow.rebuild_for_layer (
             layer_adapter = layer_adapter,
             update_status = bool (update_status),
@@ -181,8 +210,8 @@ class observation_build_actions_controller_t:
 
     def rebuild_measurement_overlays_for_layer (
         self,
-        *,
         layer_adapter: image_layer_adapter_t,
+        *,
         update_status: bool,
     ) -> None:
         self._remember_layer_if_present (
@@ -227,6 +256,17 @@ class observation_build_actions_controller_t:
             update_status = bool (update_status),
         )
 
+    def rebuild_geometry_overlays_for_layer(self, *, layer_adapter, block_key: str,
+                                            update_status: bool) -> None:
+        layer_key = self._layer_key(layer_adapter)
+        self._remember_layer_if_present(layer_key)
+        build_flow = self._build_flow()
+        if build_flow is None:
+            return
+        rebuild = getattr(build_flow, "rebuild_geometry_overlays_for_layer")
+        job = rebuild(layer_adapter=layer_adapter, block_key=block_key, update_status=update_status)
+        self._schedule_background_ephemeris_rebuild(layer_adapter, layer_key, job)
+
     def rebuild_compass_info_overlays_for_layer (
         self,
         layer_adapter: image_layer_adapter_t,
@@ -237,6 +277,8 @@ class observation_build_actions_controller_t:
         )
         build_flow = self._build_flow ()
         if build_flow is None:
+            return
+        if self._rebuild_local_if_uncached(build_flow, layer_adapter, update_status):
             return
         rebuild_compass_info = getattr (build_flow, "rebuild_compass_info_overlays_for_layer", None)
         if callable (rebuild_compass_info):
@@ -249,6 +291,15 @@ class observation_build_actions_controller_t:
             layer_adapter = layer_adapter,
             update_status = bool (update_status),
         )
+
+    def _rebuild_local_if_uncached(self, build_flow, layer_adapter, update_status: bool) -> bool:
+        has_cached = getattr(build_flow, "has_cached_ephemeris_for_layer", None)
+        rebuild_local = getattr(build_flow, "rebuild_local_overlay_for_layer", None)
+        if not callable(has_cached) or not callable(rebuild_local) or has_cached(layer_adapter=layer_adapter):
+            return False
+        job = rebuild_local(layer_adapter=layer_adapter, update_status=bool(update_status))
+        self._schedule_background_ephemeris_rebuild(layer_adapter, self._layer_key(layer_adapter), job)
+        return True
 
     def _set_status_text (self, value: str) -> None:
         try:
@@ -295,12 +346,10 @@ class observation_build_actions_controller_t:
                 submitted_at,
                 payload,
             )
-        self._compute_manager.submit_latest (
-            job_key,
-            _run_ephemeris_job,
-            resolved_on_result,
-            self._on_background_ephemeris_error,
-        )
+        submit(self._viewer, self._compute_manager, job_t(
+            job_key, "Observation ephemeris", _run_ephemeris_job,
+            resolved_on_result, self._on_background_ephemeris_error,
+        ))
 
     def _schedule_astroquery_warmup_once (self) -> None:
         if self._cleanup_done or self._astroquery_warmup_started:
@@ -338,6 +387,9 @@ class observation_build_actions_controller_t:
             return
         if layer_adapter is None or not getattr (layer_adapter, "is_valid", False):
             return
+        active = self._active_image_adapter()
+        if not self._overlay_enabled_getter() or self._layer_key(active) != self._layer_key(layer_adapter):
+            return
         worker_elapsed_ms = self._worker_elapsed_ms(payload)
         self._debug_reporter.report_worker_profile (
             layer_name = str (getattr (getattr (layer_adapter, "layer", None), "name", "") or ""),
@@ -352,6 +404,8 @@ class observation_build_actions_controller_t:
             layer_adapter,
             update_status = True,
         )
+        # Distances were deliberately unavailable during the local-first build.
+        self.rebuild_measurement_overlays_for_layer(layer_adapter, update_status=False)
 
     def _on_background_ephemeris_error (self, exc: Exception) -> None:
         _ = exc

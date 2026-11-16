@@ -82,3 +82,4 @@ class multi_frame_reconstruction_node_t (basic_node_t):
 class super_resolution_node_t (multi_frame_reconstruction_node_t):
     node_kind: Literal ["super-resolution"] = "super-resolution"
     params: SRParams | None = None
+    settings: dict = field(default_factory=dict)

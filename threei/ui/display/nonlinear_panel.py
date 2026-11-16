@@ -18,11 +18,9 @@ from threei.ui.common.provenance import (
     provenance_pending_step_metadata,
     provenance_step_t,
 )
-from threei.ui.derived_image.widget_controller import (
-    derived_image_panel_base_t,
-    derived_image_widget_controller_t,
-    fixed_contrast_policy_t,
-)
+from threei.ui.derived_image.contrast import fixed_contrast_policy_t
+from threei.ui.derived_image.panel import derived_image_panel_base_t
+from threei.ui.derived_image.controller import derived_image_widget_controller_t
 
 
 class nonlinear_widget_controller_t (derived_image_widget_controller_t):
