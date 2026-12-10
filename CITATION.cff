@@ -1,0 +1,44 @@
+cff-version: "1.2.0"
+message: "If you use 3i in your research, please cite the archived version of the software."
+title: "3i: Astronomical FITS Image Analysis Workspace"
+type: software
+
+authors:
+  - family-names: "Sattarov"
+    given-names: "Timur"
+    orcid: "https://orcid.org/0009-0009-8546-4288"
+
+version: "1.15.0"
+date-released: "2026-12-09"
+license: MIT
+
+doi: "10.5281/zenodo.25053109"
+
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25053108"
+    description: "Concept DOI for all archived versions of 3i."
+
+repository-code: "https://github.com/hexopollika/threei"
+repository: "https://zenodo.org/records/25053109"
+url: "https://github.com/hexopollika/threei"
+
+abstract: >-
+  3i (threei) is an open-source, napari-based desktop
+  application for astronomical FITS image processing,
+  visualization, and quantitative analysis, with
+  particular emphasis on cometary morphology and faint
+  extended structures.
+
+keywords:
+  - astronomy
+  - astrophysics
+  - FITS
+  - napari
+  - astronomical image processing
+  - cometary morphology
+  - multi-frame super-resolution
+  - Larson-Sekanina filtering
+  - point spread function
+  - scientific visualization
+  - research software

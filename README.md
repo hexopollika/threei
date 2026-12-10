@@ -1,5 +1,7 @@
 # 3i
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25053108.svg)](https://doi.org/10.5281/zenodo.25053108)
+
 3i (`threei`) is a napari-based desktop application for inspecting FITS images
 and processing astronomical observations. It combines image inspection, target
 centre estimation, filtering, PSF diagnostics, target-aligned reconstruction,
